@@ -18,7 +18,9 @@ concurrency:
 jobs:
   test:
     name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    # ubuntu-latest（26.04）には Python 3.9 の配布版が無い（actions/python-versions の 3.9 は
+    # 24.04 まで）ため、版を固定する。3.9 を検証するあいだは ubuntu-latest に戻さない。
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

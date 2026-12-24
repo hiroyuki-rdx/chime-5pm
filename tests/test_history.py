@@ -680,5 +680,20 @@ class RecentTest(HistoryTestCase):
         self.assertEqual(len(captured.records), 1)
 
 
+class LateSkipEntryTest(unittest.TestCase):
+    """予定の時刻を大きく過ぎて鳴らさなかった回は、``skipped`` に ``late_seconds`` を添える。"""
+
+    def test_how_late_is_kept_as_whole_seconds_after_the_other_fields(self):
+        made = entry(played=0, total=0, result="skipped", reason="予定の時刻を約 270 分過ぎたため", late_seconds=16203.4)
+        self.assertEqual(made["late_seconds"], 16203)
+        self.assertIs(type(made["late_seconds"]), int)
+        self.assertEqual(list(made)[-2:], ["reason", "late_seconds"])
+        self.assertEqual(made["result"], "skipped")
+
+    def test_it_is_added_only_when_given(self):
+        self.assertNotIn("late_seconds", entry())
+        self.assertNotIn("late_seconds", entry(result="skipped", reason="休止", late_seconds=None))
+
+
 if __name__ == "__main__":
     unittest.main()

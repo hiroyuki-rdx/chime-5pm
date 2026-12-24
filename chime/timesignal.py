@@ -92,7 +92,11 @@ def _synthesize(settings: Mapping[str, Any], sample_rate: int) -> List[int]:
 
 
 def _write_wav(path: str, frames: List[int], sample_rate: int, channels: int) -> None:
-    """モノラルのサンプル列を 16bit PCM の WAV として保存する（全チャンネル同じ音）。"""
+    """モノラルのサンプル列を 16bit PCM の WAV として保存する（全チャンネル同じ音）。
+
+    一時ファイルに書いてから置き換える。途中で失敗しても、元のファイルはそのまま残り、
+    一時ファイルも残さない。
+    """
     # abspath は必ず絶対パスを返すので、dirname が空になることは無い（相対パスの
     # ファイル名だけでも作業ディレクトリが入る）。
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -101,11 +105,20 @@ def _write_wav(path: str, frames: List[int], sample_rate: int, channels: int) ->
         clipped = max(-_MAX_AMPLITUDE, min(_MAX_AMPLITUDE, sample))
         packed += struct.pack("<h", clipped) * channels
 
-    with wave.open(path, "wb") as handle:
-        handle.setnchannels(channels)
-        handle.setsampwidth(2)
-        handle.setframerate(sample_rate)
-        handle.writeframes(bytes(packed))
+    temp_path = "{0}.{1}.tmp".format(path, os.getpid())
+    try:
+        with wave.open(temp_path, "wb") as handle:
+            handle.setnchannels(channels)
+            handle.setsampwidth(2)
+            handle.setframerate(sample_rate)
+            handle.writeframes(bytes(packed))
+        os.replace(temp_path, path)
+    except BaseException:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+        raise
 
 
 def generate_time_signal(path: str, settings: Mapping[str, Any],
@@ -123,12 +136,28 @@ def generate_time_signal(path: str, settings: Mapping[str, Any],
     return path
 
 
+def _is_complete_wav(path: str) -> bool:
+    """``path`` が、最後のフレームまで読める WAV か（音の中身は調べない）。
+
+    空のファイル・途中で切れたファイル・壊れたヘッダーを見分ける。ヘッダーだけでは
+    途中で切れたファイルが通るので、宣言されている最後の 1 フレームを読む（毎時の確認でも軽い）。
+    """
+    try:
+        with wave.open(path, "rb") as handle:
+            handle.setpos(handle.getnframes() - 1)  # 0 フレームなら例外
+            return len(handle.readframes(1)) == handle.getnchannels() * handle.getsampwidth()
+    except Exception:  # wave は壊れ方により wave.Error・EOFError・RuntimeError などを出す
+        return False
+
+
 def ensure_time_signal(path: str, settings: Mapping[str, Any],
                        mixer: Mapping[str, Any], force: bool = False) -> str:
-    """時報音の WAV が無ければ生成する。"""
-    if force or not os.path.exists(path):
-        return generate_time_signal(path, settings, mixer)
-    return path
+    """時報音の WAV が無いか、壊れていて読めなければ生成する。"""
+    if not force and os.path.exists(path):
+        if _is_complete_wav(path):
+            return path
+        logger.warning("時報音のファイルが壊れているため、作り直します: %s", path)
+    return generate_time_signal(path, settings, mixer)
 
 
 def _text_setting(settings: Optional[Mapping[str, Any]], key: str) -> Any:

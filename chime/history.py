@@ -3,8 +3,9 @@
 ``cache/history.jsonl`` に、いつ・どの放送が・どう終わったかを 1 行ずつ追記する。
 ``--status`` で直近の放送を見るためのもので、放送そのものには影響しない。
 書けなくても放送は止めない（警告を残すだけ）。読むときも、壊れた行や
-知らない版の行は黙って飛ばす。鳴らさなかった放送（休止中。``skipped``）や、停止要求で
-途中で止まった放送（``interrupted``）も、同じように 1 行残す。
+知らない版の行は黙って飛ばす。鳴らさなかった放送（休止中、または予定の時刻を
+大きく過ぎた回。``skipped``）や、停止要求で途中で止まった放送（``interrupted``）も、
+同じように 1 行残す。
 
 行が増えすぎないよう、``max_lines`` を超えたら新しい ``keep_lines`` 行だけに
 書き直す（一時ファイルに書いてから置き換えるので、途中で電源が落ちても
@@ -46,7 +47,8 @@ def make_entry(*, at: datetime, key: str, kind: str, played: int, total: int,
                silent: Sequence[str] = (), warnings: Sequence[str] = (),
                degraded: bool = False, error: Optional[str] = None,
                missing: Sequence[str] = (), result: Optional[str] = None,
-               reason: Optional[str] = None) -> Dict[str, Any]:
+               reason: Optional[str] = None,
+               late_seconds: Optional[float] = None) -> Dict[str, Any]:
     """1 回の放送の履歴 1 件（JSON にできる辞書）を作る。
 
     ``at`` は放送の日時（タイムゾーン付き）で、``day`` はその日付（YYYY-MM-DD）。
@@ -71,8 +73,9 @@ def make_entry(*, at: datetime, key: str, kind: str, played: int, total: int,
     ``ok``
         すべて鳴らせた。
     ``skipped``
-        休止（「今日だけ止める」）のために鳴らさなかった。``reason`` に理由を添える。
-        再生していないので ``played`` と ``total`` は 0。
+        鳴らさなかった。``reason`` に理由を添える。再生していないので ``played`` と
+        ``total`` は 0。休止（「今日だけ止める」）のためか、``late_seconds`` があれば、
+        予定の時刻を大きく過ぎていたため。
     ``interrupted``
         停止要求（サービスの停止など）で、再生の途中で止まった。``played`` は止まるまでに
         鳴らせた部品の数。
@@ -80,9 +83,12 @@ def make_entry(*, at: datetime, key: str, kind: str, played: int, total: int,
     引数の ``result`` は ``skipped`` / ``interrupted`` のように、呼び出し側が決める結果を
     渡すためのもの（``None`` なら上の判定のまま）。知らない値は :class:`ValueError`。
     ``reason`` は結果の理由で、渡されたときだけ ``"reason"`` を付ける。
+    ``late_seconds`` は、予定の時刻を大きく過ぎて鳴らさなかったときの遅れ（秒。整数にする）で、
+    渡されたときだけ ``"late_seconds"`` を付ける（休止の ``skipped`` と区別する印）。
 
-    ``result`` と ``reason`` も後から足した項目で、``HISTORY_VERSION`` は上げていない。
-    読む側は、知らない ``result`` の値を見ても落ちないこと（飛ばさず、そのまま表示する）。
+    ``result``・``reason``・``late_seconds`` も後から足した項目で、``HISTORY_VERSION`` は
+    上げていない。読む側は、知らない ``result`` の値を見ても落ちないこと（飛ばさず、
+    そのまま表示する）。
     """
     if result is not None and result not in RESULTS:
         raise ValueError("履歴の結果は {0} のいずれかです: {1!r}".format("・".join(RESULTS), result))
@@ -106,6 +112,8 @@ def make_entry(*, at: datetime, key: str, kind: str, played: int, total: int,
         entry["error"] = error
     if reason is not None:
         entry["reason"] = reason
+    if late_seconds is not None:
+        entry["late_seconds"] = int(late_seconds)
     return entry
 
 

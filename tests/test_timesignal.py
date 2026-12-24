@@ -355,15 +355,101 @@ class GenerateTest(unittest.TestCase):
         self.assertGreater(os.path.getmtime(path), old)
 
     def test_ensure_force_replaces_the_contents(self):
-        path = self._generate()
-        with open(path, "wb") as handle:
-            handle.write(b"not a wav")
+        path = self._generate(mixer={"frequency": 8000, "channels": 1})
         timesignal.ensure_time_signal(path, SETTINGS, MIXER)
-        with open(path, "rb") as handle:
-            self.assertEqual(handle.read(), b"not a wav")
+        with wave.open(path, "rb") as handle:
+            self.assertEqual(handle.getframerate(), 8000)
         timesignal.ensure_time_signal(path, SETTINGS, MIXER, force=True)
         with wave.open(path, "rb") as handle:
             self.assertEqual(handle.getframerate(), 44100)
+
+
+class BrokenFileTest(unittest.TestCase):
+    """壊れた時報音（停電・SD カードの劣化）は、人が直さなくても作り直す。"""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        self.path = os.path.join(self.directory, "time_signal.wav")
+        timesignal.generate_time_signal(self.path, SETTINGS, MIXER)
+        self.good = self._read()
+
+    def _read(self):
+        with open(self.path, "rb") as handle:
+            return handle.read()
+
+    def _write(self, data):
+        with open(self.path, "wb") as handle:
+            handle.write(data)
+
+    def test_ensure_regenerates_a_broken_file(self):
+        cases = {
+            "空": b"",
+            "ゴミ": b"not a wav",
+            "ゼロ埋め": b"\0" * len(self.good),
+            "ヘッダーの途中まで": self.good[:20],
+            "ヘッダーだけ": self.good[:44],
+            "半分まで": self.good[:len(self.good) // 2],
+            "末尾の 1 バイト欠け": self.good[:-1],
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                self._write(data)
+                timesignal.ensure_time_signal(self.path, SETTINGS, MIXER)
+                self.assertEqual(self._read(), self.good)
+
+    def test_ensure_regenerates_a_wav_without_any_frame(self):
+        with wave.open(self.path, "wb") as handle:
+            handle.setnchannels(2)
+            handle.setsampwidth(2)
+            handle.setframerate(44100)
+        timesignal.ensure_time_signal(self.path, SETTINGS, MIXER)
+        self.assertEqual(self._read(), self.good)
+
+    def test_ensure_keeps_the_files_this_code_generates(self):
+        # 誤って「壊れている」と判定して、毎時作り直さないこと。
+        variants = (
+            (SETTINGS, {"frequency": 8000, "channels": 1}),
+            (SETTINGS, {"frequency": 22050, "channels": 2}),
+            (dict(SETTINGS, short_pip_count=0), MIXER),
+            (dict(SETTINGS, long_pip={"frequency": 880, "duration_ms": 0}), MIXER),
+        )
+        for settings, mixer in variants:
+            with self.subTest(settings=settings, mixer=mixer):
+                timesignal.generate_time_signal(self.path, settings, mixer)
+                with mock.patch.object(timesignal, "generate_time_signal") as generate:
+                    timesignal.ensure_time_signal(self.path, settings, mixer)
+                generate.assert_not_called()
+
+    def test_a_failed_write_leaves_the_old_file_and_no_temporary_file(self):
+        failures = (
+            mock.patch.object(wave.Wave_write, "writeframes", side_effect=OSError("満杯")),
+            mock.patch("chime.timesignal.os.replace", side_effect=OSError("置き換え不可")),
+        )
+        for failure in failures:
+            with self.subTest(failure.attribute):
+                self._write(self.good)
+                with failure, self.assertRaises(OSError):
+                    timesignal.generate_time_signal(
+                        self.path, SETTINGS, {"frequency": 8000, "channels": 1})
+                self.assertEqual(self._read(), self.good)
+                self.assertEqual(os.listdir(self.directory), ["time_signal.wav"])
+
+    def test_a_failed_first_write_leaves_nothing_behind(self):
+        os.remove(self.path)
+        with mock.patch.object(wave.Wave_write, "writeframes", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                timesignal.generate_time_signal(self.path, SETTINGS, MIXER)
+        self.assertEqual(os.listdir(self.directory), [])
+
+    def test_ensure_reports_a_failed_regeneration(self):
+        # 作り直せなければ例外にする（呼び出し側が、既存のファイルを使う側へ倒す）。
+        self._write(b"not a wav")
+        with mock.patch("chime.timesignal.os.replace", side_effect=OSError("書けない")):
+            with self.assertRaises(OSError):
+                timesignal.ensure_time_signal(self.path, SETTINGS, MIXER)
+        self.assertEqual(self._read(), b"not a wav")
 
 
 if __name__ == "__main__":

@@ -322,7 +322,8 @@ class RunStatusTest(StatusCase):
         self.assertEqual(code, 0, output)
 
     def test_a_partial_last_broadcast_is_shown_with_its_silent_texts_but_is_not_a_failure(self):
-        self.add_history(played=2, total=3, silent=["今日は晴れなのだ。"])
+        # 無音の文言は部品にならないので、件数（played / total）には入らない。
+        self.add_history(played=3, total=3, silent=["今日は晴れなのだ。"])
         code, output = self.show()
         self.assertEqual(code, 0, output)
         self.assertIn("一部のみ", output)
@@ -698,7 +699,7 @@ class DescribeEntryTest(unittest.TestCase):
         entry = self.entry(played=1, total=2, missing=["閉館アナウンス"], silent=["あ。"])
         line = describe_entry(entry, TZ)
         self.assertEqual(
-            line, "10/09 16:57  閉館放送  一部のみ  欠けた音源: 「閉館アナウンス」  無音: 「あ。」")
+            line, "10/09 16:57  閉館放送  一部のみ  1/2 件を再生  欠けた音源: 「閉館アナウンス」  無音: 「あ。」")
 
     def test_the_error_comes_first_then_the_missing_parts(self):
         entry = self.entry(played=0, total=0, error="OSError: x", missing=["蛍の光"])
@@ -1555,6 +1556,103 @@ class WaitIdleTest(unittest.TestCase):
             finally:
                 os.chdir(cwd)
             self.assertEqual(os.listdir(tmp), [])
+
+
+class LateSkipStatusTest(unittest.TestCase):
+    """予定の時刻を大きく過ぎて鳴らさなかった回は、休止（「止めていた」）と区別して見せる。"""
+
+    LATE = {"at": "2026-10-09T10:00:00+09:00", "kind": "hourly", "result": "skipped",
+            "reason": "予定の時刻を約 270 分過ぎたため", "late_seconds": 16203}
+    PAUSED = {"result": "skipped", "reason": "休止"}
+
+    def status(self, history):
+        return status.Status(
+            version="v", now=FRIDAY, ntp=True, active="active", enabled="enabled",
+            backend="pygame", production=True, history=history, upcoming=[],
+            coverage=SimpleNamespace(ok=True, missing=[], total=1), zone=TZ)
+
+    def test_the_line_says_it_was_passed_over_not_paused(self):
+        self.assertEqual(describe_entry(self.LATE, TZ),
+                         "10/09 10:00  時報      見送り  予定の時刻を約 270 分過ぎたため")
+
+    def test_a_skipped_line_without_a_usable_lateness_is_still_a_pause(self):
+        for late in (None, "5", True, -1, 2.5, []):
+            entry = dict(self.LATE, reason="休止", late_seconds=late)
+            with self.subTest(late=late):
+                self.assertEqual(describe_entry(entry, TZ), "10/09 10:00  時報      止めていた  休止")
+
+    def test_the_latest_passed_over_broadcast_needs_attention(self):
+        for history in ([self.LATE], [self.LATE, {"result": "ok"}], [self.PAUSED, self.LATE]):
+            with self.subTest(history=history):
+                found = self.status(history)
+                [reason] = attention(found)
+                self.assertIn("直近の放送は、予定の時刻を大きく過ぎていたため鳴らしていません", reason)
+                self.assertEqual(found.last_broadcast, self.LATE)
+
+    def test_the_reason_does_not_blame_the_clock_alone(self):
+        # 時計が正しくても、準備（天気の取得など）に時間がかかりすぎれば見送る。
+        [reason] = attention(self.status([self.LATE]))
+        self.assertIn("時計がずれたか、準備に時間がかかりすぎたと思われます", reason)
+        self.assertIn("時刻の同期", reason)
+        self.assertIn("ネットワーク", reason)
+        self.assertIn("journalctl -u campus_chime.service", reason)
+
+    def test_the_next_good_broadcast_clears_it(self):
+        self.assertEqual(attention(self.status([{"result": "ok"}, self.LATE])), [])
+
+
+class LateSkipRunStatusTest(StatusCase):
+    def test_it_is_shown_through_the_history_file(self):
+        self.add_history(played=0, total=0, result="skipped", reason="予定の時刻を約 270 分過ぎたため",
+                         late_seconds=16203)
+        code, output = self.show()
+        self.assertEqual(code, 1, output)
+        self.assertIn("見送り  予定の時刻を約 270 分過ぎたため", output)
+        self.assertNotIn("止めていた", output)
+
+
+class SkippedPartStatusTest(unittest.TestCase):
+    """再生できずに飛ばした音源がある回（``partial`` で ``played < total``）は、件数を見せて要確認にする。"""
+
+    SKIPPED = {"at": "2026-10-09T16:57:00+09:00", "kind": "closing", "result": "partial",
+               "played": 1, "total": 2, "silent": [], "missing": []}
+
+    make = AttentionTest.status
+
+    def test_the_line_says_how_many_were_played(self):
+        self.assertEqual(describe_entry(self.SKIPPED, TZ),
+                         "10/09 16:57  閉館放送  一部のみ  1/2 件を再生")
+
+    def test_the_latest_broadcast_with_a_skipped_part_needs_attention(self):
+        for history in ([self.SKIPPED], [self.SKIPPED, {"result": "ok"}],
+                        [{"result": "skipped", "reason": "休止"}, self.SKIPPED]):
+            with self.subTest(history=history):
+                found = self.make(history=history)
+                [reason] = attention(found)
+                self.assertIn("直近の放送で、再生できずに飛ばした音源があります", reason)
+                self.assertIn("--check", reason)
+                self.assertIn("journalctl -u campus_chime.service", reason)
+                self.assertIn("再生できない音源を飛ばします", reason)
+
+    def test_silent_phrases_old_rows_and_other_results_are_not_reported(self):
+        for entry in (dict(self.SKIPPED, played=2, silent=["あ。"]),  # 無音の文言は件数に入らない
+                      {"result": "partial"},                          # 件数の無い古い行
+                      dict(self.SKIPPED, total=None), dict(self.SKIPPED, played="1"),
+                      dict(self.SKIPPED, played=True), dict(self.SKIPPED, result="ok")):
+            with self.subTest(entry=entry):
+                self.assertEqual(attention(self.make(history=[entry])), [])
+                self.assertNotIn("件を再生", describe_entry(entry, TZ))
+
+    def test_the_next_complete_broadcast_clears_it(self):
+        self.assertEqual(attention(self.make(history=[{"result": "ok"}, self.SKIPPED])), [])
+
+
+class SkippedPartRunStatusTest(StatusCase):
+    def test_it_is_shown_through_the_history_file(self):
+        self.add_history(kind="closing", key="closing", played=1, total=2)
+        code, output = self.show()
+        self.assertEqual(code, 1, output)
+        self.assertIn("一部のみ  1/2 件を再生", output)
 
 
 if __name__ == "__main__":

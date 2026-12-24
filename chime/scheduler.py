@@ -15,7 +15,8 @@
 1 秒ごとに現在時刻を比較する方式ではなく、次のイベント時刻を求めて
 そこまで sleep する方式とした（NFR-02: 待機中の CPU 使用率）。
 NTP による時刻補正に追従できるよう、sleep は最大 ``max_sleep`` 秒ずつに
-分割して都度実時刻を読み直す。
+分割して都度実時刻を読み直す。読み直した時刻が戻っていたら（時計を手で直した、
+など）、古い目標を待ち続けず、呼び出し側に予定を選び直させる。
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .closures import Closure, ClosureCalendar
 
@@ -34,6 +35,10 @@ logger = logging.getLogger(__name__)
 #: イベントを探索する最大日数。土日・祝日の連続だけでなく、年末年始や長期休館
 #: （``schedule.closures``）をまたいでも、休み明けの最初の予定を見つけられる長さ。
 MAX_LOOKAHEAD_DAYS = 400
+
+#: 待っているあいだに時計がこの秒数より大きく戻ったら、待つのをやめる（呼び出し側が予定を
+#: 選び直す）。NTP の細かい補正（数秒）では選び直さない。
+CLOCK_BACK_SECONDS = 10.0
 
 #: ``date.weekday()`` の値（月曜が 0）に対応する曜日の名前。
 WEEKDAY_NAMES = ("月", "火", "水", "木", "金", "土", "日")
@@ -89,6 +94,10 @@ class Scheduler:
         # 書き方の正しくない休館日の項目は、その項目だけ無視する（鳴らす側に倒す）。
         self.closures = ClosureCalendar(self.settings.get("closures"))
         self._clock = clock or (lambda: datetime.now(self.tzinfo))
+        #: 直近の :meth:`sleep_until` が、時計の逆戻りのために打ち切ったか。
+        self.clock_went_back = False
+        #: 前に待機の中で時計を読んだときの ``(時刻の秒数, time.monotonic())``。
+        self._last_reading: Optional[Tuple[float, float]] = None
 
     # ------------------------------------------------------------------
     def now(self) -> datetime:
@@ -223,21 +232,44 @@ class Scheduler:
         return None
 
     # -- 待機 -----------------------------------------------------------
+    def _stepped_back(self, now: datetime) -> float:
+        """前に読んだときから時計が戻った秒数（戻っていなければ 0 以下）。今回の読みを覚える。
+
+        経過した時間は ``time.monotonic``（時刻を直しても飛ばない）で測るので、眠った時間より
+        小さい戻りも分かる。前の待機の読みと比べるので、待機と待機のあいだ（組み立てや再生の
+        最中）に戻ったことも分かる。
+        """
+        wall, ticks = now.timestamp(), time.monotonic()
+        previous, self._last_reading = self._last_reading, (wall, ticks)
+        if previous is None:
+            return 0.0
+        return (ticks - previous[1]) - (wall - previous[0])
+
     def sleep_until(self, target: datetime, stop: Optional[threading.Event] = None,
                     precise: bool = False,
                     interrupt: Optional[Callable[[], bool]] = None) -> bool:
-        """``target`` まで待つ。停止要求・割り込みで打ち切った場合は ``False`` を返す。
+        """``target`` まで待つ。停止要求・割り込み・時計の逆戻りで打ち切った場合は ``False`` を返す。
 
         ``interrupt`` は「今日は止める」のような、待つ途中で放送を取りやめる合図の
         確認。1 回分の待機（``max_sleep`` 秒以内）が終わるたびに呼び、``True`` を
         返したら待つのをやめる。正時直前の最終調整（残り 0.25 秒以内）では呼ばない
         （ポーンを遅らせない）。確認で例外が出ても待機は続ける（鳴らす側に倒す）。
+
+        時計が :data:`CLOCK_BACK_SECONDS` 秒より大きく戻ったときは ``clock_went_back`` を
+        真にして打ち切る（そのまま待つと、新しい時刻から ``target`` までの予定を飛ばす）。
         """
+        self.clock_went_back = False
         interrupt_failed = False
         while True:
             if stop is not None and stop.is_set():
                 return False
-            remaining = (target - self.now()).total_seconds()
+            now = self.now()
+            stepped = self._stepped_back(now)
+            if stepped > CLOCK_BACK_SECONDS:
+                logger.warning("時計が %.0f 秒戻りました。待つのをやめて、予定を選び直します。", stepped)
+                self.clock_went_back = True
+                return False
+            remaining = (target - now).total_seconds()
             if interrupt is not None and not (precise and 0 < remaining <= 0.25):
                 try:
                     if interrupt():

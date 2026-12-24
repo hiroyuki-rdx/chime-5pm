@@ -11,8 +11,11 @@
 
 どのバックエンドも、``play(segments, stop=...)`` に渡した :class:`threading.Event` が
 立てば再生を打ち切り（:class:`PlaybackInterrupted`）、1 つの音源が長く鳴り続けても
-上限の秒数で打ち切る（:class:`PlaybackError`）。音量は ``audio.volume`` を音源の種類
+上限の秒数で打ち切る（:class:`PlayerFailure`）。音量は ``audio.volume`` を音源の種類
 （:attr:`Segment.kind`）ごとに引く（:func:`volume_for`）。何も指定しなければ従来どおり動く。
+
+1 つの音源が再生できないとき（壊れたファイルなど）は、ERROR を残してその音源だけを飛ばし、
+残りを鳴らす。再生する側の失敗（:class:`PlayerFailure`）は飛ばさない。
 
 ``command`` は、再生コマンドを自分のプロセスグループ（セッション）で起動し、止めるときは
 グループごと止める。``sh -c "aplay ..."`` のようなラッパーでも、孫の再生コマンドが
@@ -121,6 +124,13 @@ def wav_duration(path: str) -> Optional[float]:
 
 class PlaybackError(RuntimeError):
     """再生に失敗した場合に送出する。"""
+
+
+class PlayerFailure(PlaybackError):
+    """再生する側の失敗（再生コマンドが無い・起動できない、鳴り終わらず打ち切った）。
+
+    音源 1 つの問題ではないので、:meth:`Player.play` は飛ばさず、そこで放送を終える。
+    """
 
 
 class PlaybackInterrupted(PlaybackError):
@@ -288,7 +298,7 @@ class Player:
 
         待つあいだ、停止要求が立てば ``on_interrupt()`` で音を止めて
         :class:`PlaybackInterrupted` を、``limit`` 秒を過ぎれば ``on_timeout()`` で
-        止めて :class:`PlaybackError`（音源のパス入り）を送出する。
+        止めて :class:`PlayerFailure`（音源のパス入り）を送出する。
 
         確認の間隔（:data:`POLL_SECONDS`）は ``nap(秒)`` で待つ。既定は :meth:`_wait`。
         """
@@ -300,7 +310,7 @@ class Player:
                 raise self._interrupted(segment.describe())
             if self._now() >= deadline:
                 on_timeout()
-                raise PlaybackError(
+                raise PlayerFailure(
                     "再生が終わらないため打ち切りました（上限 {0:g} 秒）: {1}".format(limit, segment.path))
             nap(POLL_SECONDS)
 
@@ -329,9 +339,13 @@ class Player:
     def play(self, segments: Sequence[Segment], stop: Optional[threading.Event] = None) -> int:
         """セグメントを順番に、間に無音を挟みながら再生する。
 
-        戻り値は実際に再生したセグメント数。欠落した optional セグメントは
-        スキップされるためカウントしない。1 件も再生できなかった場合は
+        戻り値は実際に再生したセグメント数。欠落した optional セグメントと、再生に
+        失敗して飛ばしたセグメントはカウントしない。鳴らす対象が 1 件も無い場合は
         （元々セグメントが無かった場合も含め）例外を送出せず ``0`` を返す。
+
+        1 件の再生の失敗（``PlaybackError`` / ``OSError``）は ERROR に残して、残りを
+        鳴らす。1 件も鳴らせなければ、最初の失敗をそのまま送出する。:class:`PlayerFailure`
+        と、想定外の例外（設定やプログラムの誤り）は飛ばさず、そこで放送を終える。
 
         ``stop`` が立つと、鳴らしている音を止め（pygame は 0.3 秒でフェードアウト）、
         セグメントの間隔の待ちも打ち切って、:class:`PlaybackInterrupted` を送出する
@@ -347,15 +361,24 @@ class Player:
             raise self._interrupted("再生の開始前")  # デバイスは開かない
         self._stop = stop
         completed = 0
+        failure: Optional[Exception] = None
         try:
             self.open()
             for index, segment in enumerate(playable):
                 if self._stopped():
                     raise self._interrupted(segment.describe())
                 logger.info("再生[%s]: %s", self.name, segment.describe())
-                self.play_one(segment)
-                self._mark_started()  # 自分で印を付けないバックエンドも、鳴らし終えれば出した扱い
-                completed = index + 1
+                try:
+                    self.play_one(segment)
+                except (PlaybackInterrupted, PlayerFailure):
+                    raise
+                except (PlaybackError, OSError) as exc:  # 1 つの音源の失敗で、残りまで無音にしない
+                    failure = failure or exc
+                    # %r にするのは、str() が失敗する例外でもログの行が欠けないように。
+                    logger.error("再生できない音源を飛ばします: %s: %r", segment.path, exc)
+                else:
+                    self._mark_started()  # 自分で印を付けないバックエンドも、鳴らし終えれば出した扱い
+                    completed += 1
                 if self.gap_ms and index < len(playable) - 1:
                     if self._wait(self.gap_ms / 1000.0):
                         raise self._interrupted("セグメントの間隔")
@@ -365,7 +388,9 @@ class Player:
         finally:
             self._stop = None
             self.close()
-        return len(playable)
+        if failure is not None and not completed:
+            raise failure
+        return completed
 
 
 class PygamePlayer(Player):
@@ -479,16 +504,22 @@ class PygamePlayer(Player):
         # 打ち切りの秒数は、鳴らし始める前に決める（鳴らし始めたあとで例外を出して、
         # 放送を途中で投げ出さないため）。
         limit = segment_time_limit(segment, self.settings)
-        music.load(segment.path)
-        # load すると音量が戻るので、load の後・play の前に設定する。
-        self._apply_volume(music, volume_for(segment, self.settings))
-        if self._stopped():  # load〜play の間に来た停止要求では、鳴らし始めない
-            raise self._interrupted(segment.describe())
-        self._mark_started()
-        if segment.fade_in_ms > 0:
-            music.play(loops=0, fade_ms=segment.fade_in_ms)
-        else:
-            music.play()
+        try:
+            music.load(segment.path)
+            # load すると音量が戻るので、load の後・play の前に設定する。
+            self._apply_volume(music, volume_for(segment, self.settings))
+            if self._stopped():  # load〜play の間に来た停止要求では、鳴らし始めない
+                raise self._interrupted(segment.describe())
+            self._mark_started()
+            if segment.fade_in_ms > 0:
+                music.play(loops=0, fade_ms=segment.fade_in_ms)
+            else:
+                music.play()
+        except PlaybackError:
+            raise
+        except RuntimeError as exc:  # 壊れた音源などの pygame.error は RuntimeError の子
+            raise PlaybackError(
+                "音源を再生できませんでした: {0}: {1}".format(segment.path, exc)) from exc
         self._wait_for_finish(
             segment, music.get_busy, limit,
             on_interrupt=lambda: self._fade_out(music),
@@ -618,7 +649,7 @@ class CommandPlayer(Player):
         if not command:
             raise PlaybackError(f"再生コマンドが未設定の拡張子です: {segment.path}")
         if not env.has_command(command[0]):
-            raise PlaybackError(f"再生コマンドが見つかりません: {command[0]}")
+            raise PlayerFailure(f"再生コマンドが見つかりません: {command[0]}")
         if segment.fade_in_ms:
             logger.debug("command バックエンドはフェードインに対応しません（無視します）。")
         if volume_for(segment, self.settings) != 1.0:
@@ -630,7 +661,7 @@ class CommandPlayer(Player):
             # 孫まで、グループごと止められる。
             process = subprocess.Popen(command, start_new_session=True)
         except OSError as exc:
-            raise PlaybackError(
+            raise PlayerFailure(
                 f"再生コマンドを起動できませんでした（{type(exc).__name__}: {exc}）: {' '.join(command)}"
             ) from exc
         self._mark_started()
