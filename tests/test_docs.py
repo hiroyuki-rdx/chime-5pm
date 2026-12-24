@@ -1753,7 +1753,8 @@ class HistoryEntryInDocsTest(DocTestCase):
 
     def test_every_field_of_an_entry_is_a_row_of_the_specification_table(self):
         entry = make_entry(at=datetime(2026, 10, 8, 12, 0, tzinfo=ZONE), key="hourly:12",
-                           kind="hourly", played=1, total=1, error="x", reason="休止: 点検")
+                           kind="hourly", played=1, total=1, error="x", reason="休止: 点検",
+                           late_seconds=211)
         table = section(doc(SPECIFICATION_MD), "### 4.16", "### 4.17")
         for field in entry:
             with self.subTest(field=field):
@@ -4739,7 +4740,7 @@ class ClosureConfirmationInDocsTest(DocTestCase):
 # -- 時計が飛んだとき（見送り・選び直し）と、壊れた音源を飛ばすこと ------------------------------
 
 #: 再生の直前の遅れが、これより大きい回は鳴らさない（既定の設定）。
-LATE_LIMIT_SECONDS = DEFAULT_CONFIG["schedule"]["catchup_grace_seconds"] + LATE_MARGIN_SECONDS
+LATE_LIMIT_SECONDS = int(DEFAULT_CONFIG["schedule"]["catchup_grace_seconds"]) + LATE_MARGIN_SECONDS
 
 
 def table_row(text: str, start: str) -> str:
@@ -4825,8 +4826,8 @@ class ClockJumpInDocsTest(DocTestCase):
                        "{0:g} 秒より大きく戻".format(CLOCK_BACK_SECONDS)):
             with self.subTest(needle=needle):
                 self.assertInDoc(needle, part, KNOWLEDGE_BASE_MD)
-        self.assertInDoc("{0} 秒".format(LATE_LIMIT_SECONDS), table_row(doc(README_MD), "| 取りこぼし防止 |"),
-                         README_MD)
+        self.assertInDoc("{0} 秒".format(LATE_LIMIT_SECONDS),
+                         table_row(doc(README_MD), "| 時計が飛んだとき |"), README_MD)
 
     def test_the_limits_that_remain_are_written_as_the_code_behaves(self):
         # 限界の裏づけ: 違う時刻に鳴らした回はその日は選ばれず、1 日戻すとまた選ばれる
@@ -4874,19 +4875,25 @@ class BrokenSoundInDocsTest(DocTestCase):
                 _broadcast(app, event, plan)
             return played, _only_history_entry(directory), [r.getMessage() for r in captured.records]
 
-    def test_a_skipped_sound_leaves_no_note_and_the_guide_says_where_to_look(self):
+    def test_a_skipped_sound_is_explained_with_the_note_status_prints(self):
         played, entry, messages = self.play_two(audio.PlaybackError("壊れている"))
         self.assertEqual(played, ["残りの部品"])
         line = status.describe_entry(entry, ZONE)
-        self.assertTrue(line.endswith("一部のみ"), line)  # 行末に何も付かない
+        self.assertTrue(line.endswith("一部のみ  1/2 件を再生"), line)
+        note = "N/M 件を再生"
         message = next(text for text in messages if "飛ばします" in text).split(": ")[0]
         reading = section(doc(KNOWLEDGE_BASE_MD), "### 3-6.", "\n---\n")
         row = table_row(reading, "| 一部のみ |")
-        self.assertIn(message, row)
-        self.assertIn("「要確認」にもならない", row)
+        for needle in (note, message, "要確認"):
+            self.assertIn(needle, row)
+        [reason] = [reason for reason in status.attention(status.Status(
+            version="x", now=datetime(2026, 10, 14, 10, 1, tzinfo=ZONE), ntp=True, active="active",
+            enabled="enabled", backend="pygame", production=True, history=[entry], upcoming=[],
+            coverage=phrases.Coverage(total=1, missing=[], by_kind={}), zone=ZONE))]
+        self.assertInDoc("| {0} |".format(reason.split("（")[0]), reading, KNOWLEDGE_BASE_MD)
         troubleshooting = section(doc(KNOWLEDGE_BASE_MD), "### 4-1.", "### 4-2.")
         self.assertInDoc("`{0}: …`".format(message), troubleshooting, KNOWLEDGE_BASE_MD)
-        self.assertTrue(table_row(troubleshooting, "| 一部のみ（行末に何も付かない）"),
+        self.assertTrue(table_row(troubleshooting, "| 一部のみ（行末に「{0}」）".format(note)),
                         "4-1 の履歴の表に行がありません")
         self.assertIn("飛ばして", table_row(doc(README_MD), "| 壊れた音源 |"))
 
@@ -4911,11 +4918,45 @@ class BrokenSoundInDocsTest(DocTestCase):
                                               DEFAULT_CONFIG["audio"]["mixer"])
             self.assertGreater(os.path.getsize(path), 0)
         message = captured.records[0].getMessage().split(": ")[0]
-        for start, end in (("### 3-6.", "\n---\n"), ("### 4-1.", "### 4-2.")):
-            with self.subTest(part=start):
-                self.assertInDoc("作り直", table_row(section(doc(KNOWLEDGE_BASE_MD), start, end),
-                                                     "| `{0}`".format(message) if start == "### 4-1."
-                                                     else "| 音源 NG（時報音）"), KNOWLEDGE_BASE_MD)
+        for part, row_start in ((("### 3-6.", "\n---\n"), "| 音源 NG（時報音）"),
+                                (("### 4-1.", "### 4-2."), "| `{0}".format(message))):
+            with self.subTest(part=part[0]):
+                row = table_row(section(doc(KNOWLEDGE_BASE_MD), *part), row_start)
+                self.assertInDoc("作り直", row, KNOWLEDGE_BASE_MD)
+
+
+class ClockAndSoundInTheSpecificationTest(DocTestCase):
+    """仕様書と要件定義書が、時計が飛んだときと壊れた音源の扱いを、実装の値で書いていること。"""
+
+    def part(self, name: str, start: str, end: str) -> str:
+        return section(doc(name), start, end)
+
+    def test_the_specification_states_the_thresholds_the_code_uses(self):
+        loop = self.part(SPECIFICATION_MD, "### 4.10 ", "### 4.11 ")
+        wait = self.part(SPECIFICATION_MD, "### 4.8 ", "### 4.9 ")
+        requirement = self.part(REQUIREMENTS_MD, "### FR-07", "### FR-08")
+        for name, text in ((SPECIFICATION_MD, loop), (REQUIREMENTS_MD, requirement)):
+            for needle in ("{0} 秒".format(LATE_MARGIN_SECONDS), "{0} 秒".format(LATE_LIMIT_SECONDS),
+                           "{0:g} 秒より大きく".format(CLOCK_BACK_SECONDS), "見送り", "選び直"):
+                with self.subTest(doc=name, needle=needle):
+                    self.assertInDoc(needle, text, name)
+        self.assertInDoc("{0:g} 秒（`CLOCK_BACK_SECONDS`）".format(CLOCK_BACK_SECONDS), wait, SPECIFICATION_MD)
+
+    def test_the_specification_no_longer_says_the_time_signal_is_only_made_when_missing(self):
+        spec = doc(SPECIFICATION_MD)
+        self.assertNotInDoc("合成は時報音が無いときだけ", spec, SPECIFICATION_MD)
+        row = table_row(self.part(SPECIFICATION_MD, "### 4.2 ", "### 4.3 "), "| `ensure_time_signal")
+        self.assertIn("壊れて", row)
+
+    def test_the_specification_says_which_failures_are_skipped(self):
+        player = self.part(SPECIFICATION_MD, "### 4.3 ", "### 4.4 ")
+        for needle in ("再生できない音源を飛ばします", "`PlayerFailure`"):
+            with self.subTest(needle=needle):
+                self.assertInDoc(needle, player, SPECIFICATION_MD)
+        screen = self.part(SPECIFICATION_MD, "### 4.15 ", "### 4.16 ")
+        for needle in ("見送り", "N/M 件を再生"):
+            with self.subTest(needle=needle):
+                self.assertInDoc(needle, screen, SPECIFICATION_MD)
 
 
 if __name__ == "__main__":
