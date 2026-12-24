@@ -151,7 +151,7 @@ v1.x で起きていた問題と、v3.0.0 での解決は次のとおりです�
 | 項目 | 内容 |
 |---|---|
 | ハードウェア | Raspberry Pi 3 Model B（RAM 1GB / Wi-Fi は 2.4GHz 帯のみ） |
-| OS | Raspberry Pi OS **Lite 32bit**（Bookworm 系）/ Headless |
+| OS | Raspberry Pi OS **Lite 32bit**（Bookworm 系）/ Headless。いまの標準は Trixie なので、書き込むときに Bookworm 版を選ぶ（[docs/SETUP.md](docs/SETUP.md) 1 章） |
 | 言語 | Python 3.9 以上（Bookworm 標準は 3.11） |
 | 音声出力 | 3.5mm ジャック または USB スピーカー |
 | 音声合成 | VOICEVOX:ずんだもんの作り置き音声（`assets/voice/`）。Pi 上では実行時合成なし |
@@ -162,7 +162,8 @@ v1.x で起きていた問題と、v3.0.0 での解決は次のとおりです�
 OS の書き込みからの全手順は **[docs/SETUP.md](docs/SETUP.md)** を参照してください。以下は要約です。
 
 ```bash
-# 1. 取得（パスを変更しないこと）
+# 1. 取得（パスを変更しないこと。Lite には git が無いことがあるので、先に入れる）
+sudo apt update && sudo apt install -y git
 sudo mkdir -p /home/pi && sudo chown pi:pi /home/pi
 git clone https://github.com/hiroyuki-rdx/chime-5pm.git /home/pi/campus-chime
 cd /home/pi/campus-chime
@@ -194,7 +195,7 @@ Pi が大学のグローバルアドレスを持っていて、学外から届�
 
 ```bash
 python3 campus_chime.py                    # 常駐（systemd が実行する形）
-python3 campus_chime.py --schedule         # 次回以降の予定を表示
+python3 campus_chime.py --schedule         # 次回以降の予定を表示（次の 10 件。--schedule 100 のように増やせる）
 python3 campus_chime.py --test-hourly      # いまの時刻の時報を即再生
 python3 campus_chime.py --test-hourly 12   # 12 時の時報を即再生
 python3 campus_chime.py --test             # 閉館放送を即再生
@@ -248,9 +249,9 @@ sudo systemctl restart campus_chime.service
 
 | やりたいこと | 変更する項目 |
 |---|---|
-| 時報の時間帯を変える | `schedule.hourly.start_hour` / `end_hour` |
+| 時報の時間帯を変える | `schedule.hourly.start_hour` / `end_hour`。時刻の読み上げの作り置きは 10〜16 時の分だけ。外へ広げるなら、PC で音声を作り直す（しないと広げた時刻の読み上げが無音になる。[docs/SETUP.md](docs/SETUP.md) 7・8 章） |
 | 特定の時刻だけ止める | `schedule.hourly.skip_hours`（例: `[12]`）。12 時を止めると天気予報も流れなくなる（天気は 12 時だけのため） |
-| 閉館放送の時刻を変える | `schedule.closing.hour` / `minute` |
+| 閉館放送の時刻を変える | `schedule.closing.hour` / `minute`。読み上げは録音（`assets/announce.wav`。「午後五時…」）なので、言葉も時刻に合わせるなら差し替えが要る（[docs/SETUP.md](docs/SETUP.md) 7 章） |
 | 土曜も鳴らす | `schedule.*.weekdays` に `5` を追加（月=0〜日=6） |
 | 休館日にする（学園祭・年末年始など） | `schedule.closures.dates`（1 日ずつ）/ `ranges`（期間）。書いた日は時報も閉館放送も鳴らさない。**祝日は自動では休まない**ので、休む祝日は書く（例は [docs/SETUP.md](docs/SETUP.md) 7 章）。反映には再起動が要る |
 | 今日だけ・数日だけ止める | 設定は要らない。`--pause-today` / `--pause-until 日付`（今日から最長 31 日）。再起動も要らない（7 章） |
@@ -351,7 +352,7 @@ python3 campus_chime.py --test-hourly 12
 |---|---|
 | **読み上げが無音になる（文言が聞こえない）** | 作り置きが無い（言葉を変えた場合は PC 側での作業が要る。下記）か、`config.json` が古い可能性があります。`python3 campus_chime.py --check` の「作り置きの音声」に、声の無い文言が出ます。[SETUP.md](docs/SETUP.md) の「10-7. 読み上げが無音になる」を参照 |
 | 12 時以外に天気が流れない | **仕様です。** 天気は 12 時の 1 回だけ |
-| 決まった日に鳴らない | `python3 campus_chime.py --status` の「放送の休止」と、`--schedule` の「止めています」「休館 …」の行を見る。`--pause-*` で止めたか、設定の `schedule.closures`（休館日）に書いた日です。止めていたなら `--pause-off`、休館日なら `config.json` から消して再起動する。祝日は自動では休まない |
+| 決まった日に鳴らない | `python3 campus_chime.py --status` の「放送の休止」「休館日（今後 14 日）」と、`--schedule 100` の「止めています」「休館 …」の行を見る。`--pause-*` で止めたか、設定の `schedule.closures`（休館日）に書いた日です。止めていたなら `--pause-off`、休館日なら `config.json` から消して再起動する。祝日は自動では休まない |
 | 音が小さい・大きい | OS の音量（`alsamixer`）と、設定の `audio.volume` の両方を見る。ALSA は高めに固定し、アプリ側で絞る運用です（[docs/SETUP.md](docs/SETUP.md) 4-2） |
 | 放送が途中で終わった | `--status` の「直近の放送」が「中断」なら、再生の途中でサービスの停止・再起動を受けています（更新や手での再起動が放送と重なった）。16:55〜17:02 は避ける |
 | ログに「v6.0.0 で廃止しました」と出る | `config.json` に、廃止した古い設定の行が残っています。値は無視されて放送は止まりません。`python3 campus_chime.py --check` の「設定」に警告で出る行（「直し方: この行を消してください」）を `config.json` から消してください（天気を流す時刻は `extra_segment.weather_hours`）。[docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md) 3-3 |
@@ -362,7 +363,7 @@ python3 campus_chime.py --test-hourly 12
 
 ### 読み上げる言葉を変えたとき
 
-読み上げ音声はあらかじめ作って同梱してあり、**言葉と 1 文字単位で結びついています**。時報の言い回し・ひとこと・天気の文や**天気を読む地点**を変えた場合は、Pi に配る前に **PC 側で音声を作り直す**必要があります（Pi では作れません）。
+読み上げ音声はあらかじめ作って同梱してあり、**言葉と 1 文字単位で結びついています**。時報の言い回し・ひとこと・天気の文や**天気を読む地点**を変えた場合、時報の時間帯を 10〜16 時の外へ広げた場合は、Pi に配る前に **PC 側で音声を作り直す**必要があります（Pi では作れません）。
 
 手順は **[docs/SETUP.md](docs/SETUP.md) 9 章 B** にあります。作り直したあと、このページの `bash scripts/update.sh` に戻ってください。
 

@@ -58,7 +58,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import List, NamedTuple, Tuple
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -67,7 +67,8 @@ from tests.support import REPO_ROOT, load_manifest, logs_enabled
 
 from chime import __version__, audio, buildinfo, check, cli, configcheck, phrases, status, timesignal, weather
 from chime import config as chime_config
-from chime.app import MISSING_PREVIEW, NO_EVENTS_RECHECK_SECONDS, RETRY_SECONDS, ChimeApp
+from chime.app import (LATE_MARGIN_SECONDS, MISSING_PREVIEW, NO_EVENTS_RECHECK_SECONDS,
+                       RETRY_SECONDS, ChimeApp)
 from chime.audio import Segment
 from chime.check import INFO_LIMIT, LIST_LIMIT, Result, prerecorded_coverage, render_section, summarize
 from chime.config import BASE_DIR, DEFAULT_CONFIG, Config
@@ -75,9 +76,10 @@ from chime.history import KEEP_LINES, MAX_LINES, RESULTS, History, make_entry
 from chime.pause import MAX_PAUSE_BYTES, MAX_PAUSE_DAYS, PauseStore
 from chime.phrases import announcement_phrases, collect_phrases
 from chime.quotes import load_quotes
-from chime.scheduler import MAX_LOOKAHEAD_DAYS, Scheduler
+from chime.scheduler import CLOCK_BACK_SECONDS, MAX_LOOKAHEAD_DAYS, Scheduler
 from chime.sequence import PlaybackPlan
 from chime.state import MAX_RECENT_QUOTES
+from chime.tts import normalize_phrase
 
 import tests.test_app as app_tests
 
@@ -4535,6 +4537,385 @@ class SecuritySectionReferencesInDocsTest(unittest.TestCase):
                 if number not in headings[target]:
                     problems.append("{0}: {1}.md の {2}".format(os.path.relpath(path, REPO_ROOT), target, number))
         self.assertEqual(problems, [], "実在しない節を指しています（見出しを変えたら参照も直す）")
+
+
+# -- 導入手順（書き込む OS の版・git・音の出力先・時報の時間帯・休館日の確かめ方） ------------
+
+#: この手順書が書き込ませる OS の版（``/etc/os-release`` の ``VERSION_CODENAME``）。
+TARGET_CODENAME = "bookworm"
+
+
+class OsImageInDocsTest(DocTestCase):
+    """標準の版が新しくなったあとも、手順書が Bookworm を選ばせ、書き込んだあとに確かめさせること。"""
+
+    def test_setup_picks_the_bookworm_image_although_the_default_is_newer(self):
+        step = section(doc(SETUP_MD), "### 1-2.", "### 1-3.")
+        for needle in ("Trixie", TARGET_CODENAME.capitalize(), "Legacy"):
+            with self.subTest(needle=needle):
+                self.assertInDoc(needle, step, SETUP_MD)
+        # 「Legacy」の付かない名前をそのまま選ばせると、Trixie が書き込まれる
+        self.assertNotInDoc("**`Raspberry Pi OS Lite (32-bit)`**", step, SETUP_MD)
+
+    def test_setup_confirms_the_written_version_before_installing(self):
+        before_install = section(doc(SETUP_MD), "## 2.", "## 5.")
+        self.assertInDoc("grep VERSION_CODENAME /etc/os-release",
+                         "".join(fenced_blocks(before_install)), SETUP_MD)
+        self.assertInDoc("`VERSION_CODENAME={0}`".format(TARGET_CODENAME), before_install, SETUP_MD)
+
+    def test_the_summaries_say_which_version_to_write(self):
+        self.assertInDoc("Trixie", section(doc(README_MD), "## 5.", "## 6."), README_MD)
+        self.assertInDoc(TARGET_CODENAME.capitalize(),
+                         section(doc(KNOWLEDGE_BASE_MD), "## 1.", "## 2."), KNOWLEDGE_BASE_MD)
+
+
+_APT_GIT = re.compile(r"^(?:sudo )?apt(?:-get)? [^\n#]*\binstall\b[^\n#]* git(?![\w.-])", re.MULTILINE)
+
+
+class CloneInDocsTest(DocTestCase):
+    """git の入っていない OS でも、書かれた順に実行すれば clone できること。"""
+
+    def test_git_is_installed_before_the_clone(self):
+        for name in (README_MD, SETUP_MD):
+            with self.subTest(doc=name):
+                commands = "".join(fenced_blocks(doc(name)))
+                clone = commands.find("git clone ")
+                self.assertGreaterEqual(clone, 0, "{0} に git clone の例がありません".format(name))
+                self.assertRegex(commands[:clone], _APT_GIT,
+                                 "{0}: git clone の前に git を入れる手順がありません".format(name))
+
+
+#: サウンドのカードの番号を、決め打ちで書いたコマンド（番号は機器の構成で変わる）。
+_FIXED_CARD = re.compile(r"do_audio[ \t]+\d|defaults\.(?:pcm|ctl)\.card[ \t]+\d|^card=\d", re.MULTILINE)
+
+
+class SoundOutputInDocsTest(DocTestCase):
+    """音の出力先は ``aplay -l`` で調べた番号で指定させ、鳴らないときは指定を確かめさせること。"""
+
+    def test_no_command_chooses_a_card_by_a_fixed_number(self):
+        for name in (README_MD, SETUP_MD, KNOWLEDGE_BASE_MD):
+            with self.subTest(doc=name):
+                found = _FIXED_CARD.findall("".join(fenced_blocks(doc(name))))
+                self.assertEqual(found, [], "カードの番号は aplay -l で調べてから指定させる")
+
+    def test_the_output_is_chosen_after_listing_the_cards(self):
+        step = section(doc(SETUP_MD), "### 4-1.", "### 4-2.")
+        self.assertInDoc("bcm2835 Headphones", step, SETUP_MD)
+        commands = "".join(fenced_blocks(step))
+        self.assertInDoc("aplay -l", commands, SETUP_MD)
+        self.assertInDoc("/etc/asound.conf", commands, SETUP_MD)
+        self.assertLess(commands.index("aplay -l"), commands.index("/etc/asound.conf"))
+
+    def test_the_no_sound_steps_look_at_the_settings_that_choose_the_output(self):
+        for name, start, end in ((SETUP_MD, "### 10-1.", "### 10-2."),
+                                 (KNOWLEDGE_BASE_MD, "### 4-2.", "### 4-3.")):
+            with self.subTest(doc=name):
+                commands = "".join(fenced_blocks(section(doc(name), start, end)))
+                self.assertInDoc("~/.asoundrc", commands, name)
+                self.assertInDoc("/etc/asound.conf", commands, name)
+
+
+def voiced_hours() -> List[int]:
+    """既定の言い回しで、時刻アナウンスの作り置きの声がある時刻。"""
+    voices = load_manifest()
+    settings = DEFAULT_CONFIG["time_signal"]
+    return [hour for hour in range(24)
+            if normalize_phrase(timesignal.announce_text(hour, settings)) in voices]
+
+
+def unvoiced_announcements(overrides: dict) -> List[str]:
+    """設定の例 ``overrides`` を既定値に重ねたとき、作り置きの声が無い時刻アナウンス。"""
+    data = copy.deepcopy(DEFAULT_CONFIG)
+    _merge(data, overrides)
+    voices = load_manifest()
+    return [phrase for phrase in announcement_phrases(Config(data, base_dir=BASE_DIR))
+            if normalize_phrase(phrase) not in voices]
+
+
+class HourRangeExamplesInDocsTest(DocTestCase):
+    """時報の時間帯の例をそのまま写しても無音にならず、広げるときに要る作業が書いてあること。"""
+
+    def setUp(self):
+        hours = voiced_hours()
+        self.assertEqual(hours, list(range(hours[0], hours[-1] + 1)))
+        self.voiced = "{0}〜{1} 時".format(hours[0], hours[-1])
+
+    def test_every_config_example_that_changes_the_hours_has_all_its_voices(self):
+        checked = []
+        for path in current_doc_paths():
+            name = os.path.relpath(path, REPO_ROOT)
+            for block in fenced_blocks(read_text(path)):
+                if block.lstrip().startswith("{") and re.search(r'"(?:start_hour|end_hour)"', block):
+                    checked.append(name)
+                    with self.subTest(doc=name, example=block.strip()):
+                        self.assertEqual(unvoiced_announcements(json.loads(block)), [],
+                                         "例のとおりに設定すると、この文言が無音になります")
+        self.assertIn(os.path.join("docs", "SETUP.md"), checked, "例が 1 つも拾えていません")
+
+    def test_widening_the_hours_leaves_the_new_hours_without_a_voice(self):
+        # 文書の「範囲の外に広げると無音」という説明の裏づけ
+        settings = DEFAULT_CONFIG["time_signal"]
+        hours = voiced_hours()
+        widened = {"schedule": {"hourly": {"start_hour": hours[0] - 1, "end_hour": hours[-1] + 1}}}
+        self.assertEqual(unvoiced_announcements(widened),
+                         [timesignal.announce_text(hour, settings)
+                          for hour in (hours[0] - 1, hours[-1] + 1)])
+
+    def test_setup_says_what_widening_the_hours_needs(self):
+        chapter = section(doc(SETUP_MD), "## 7. 設定を変える", "\n## 8.")
+        part = section(chapter, "**時報の時間帯を変える", "\n**お昼")
+        for needle in (self.voiced, "無音", "--config", "8 章"):
+            with self.subTest(needle=needle):
+                self.assertInDoc(needle, part, SETUP_MD)
+        self.assertNotInDoc("対策済み", part, SETUP_MD)
+        update = section(doc(SETUP_MD), "## 9. 更新のしかた", "### A.")
+        self.assertInDoc("`schedule.hourly.start_hour` / `end_hour`", update, SETUP_MD)
+
+    def test_the_readme_row_for_the_hours_says_what_widening_needs(self):
+        row = next(line for line in doc(README_MD).splitlines()
+                   if line.startswith("| 時報の時間帯を変える |"))
+        self.assertIn(self.voiced, row)
+        self.assertIn("音声", row)
+
+    def test_the_closing_time_is_documented_with_the_recording_that_names_it(self):
+        chapter = section(doc(SETUP_MD), "## 7. 設定を変える", "\n## 8.")
+        part = section(chapter, "**閉館放送の時刻を変える", "\n**土曜日")
+        self.assertInDoc("announce.wav", part, SETUP_MD)
+        row = next(line for line in doc(README_MD).splitlines()
+                   if line.startswith("| 閉館放送の時刻を変える |"))
+        self.assertIn("announce.wav", row)
+
+
+#: 休館日を確かめるのに足りる ``--schedule`` の件数。平日は 1 日 8 件なので、件数なし（10 件）では
+#: 1 日あまりしか出ず、先の休館日の行が現れない。
+CLOSURE_SCHEDULE_ROWS = 100
+
+
+class ClosureConfirmationInDocsTest(DocTestCase):
+    """休館日が効いたかの確かめ方どおりにすると、本当にその行が出ること。"""
+
+    #: 金曜の昼。休館日の例（11/02 の月曜）の 10 日前。
+    NOW = datetime(2026, 10, 23, 12, 30, tzinfo=ZONE)
+    CLOSED_LINE = "休館 2026-11-02（月） 学園祭"
+
+    def test_the_command_setup_gives_for_confirming_a_closure_really_shows_it(self):
+        chapter = section(doc(SETUP_MD), "## 7. 設定を変える", "\n## 8.")
+        part = section(chapter, "**{0}**".format(CLOSURES_HEADING), "\n**今日だけ")
+        advice = next((line for line in part.splitlines() if "反映されたか" in line), "")
+        counts = [int(number) for number in re.findall(r"--schedule (\d+)", advice)]
+        self.assertTrue(counts, "SETUP.md: 件数を付けた --schedule を案内していません: " + advice)
+        self.assertInDoc("--status", advice, SETUP_MD)
+        with tempfile.TemporaryDirectory() as directory, example_clock(self.NOW):
+            app = _app_in(directory, **setup_example(CLOSURES_HEADING))
+            for count in counts:
+                with self.subTest(count=count):
+                    self.assertIn(self.CLOSED_LINE, printing(cli.show_schedule, app, count)[1])
+            # 件数なしでは出ないこと（案内を件数なしに戻してはいけない理由）
+            default = cli.build_parser().parse_args(["--schedule"]).schedule
+            self.assertNotIn(self.CLOSED_LINE, printing(cli.show_schedule, app, default)[1])
+
+            def no_command(*args, **kwargs):
+                raise FileNotFoundError("timedatectl / systemctl は使わない")
+
+            collected = status.collect_status(app, run=no_command, production=True)
+            self.assertIn(date(2026, 11, 2), [day for day, _ in collected.closures])
+
+    def test_no_document_looks_for_a_closure_with_schedule_without_a_count(self):
+        status_part = "休館日（今後 {0} 日）".format(status.CLOSURE_DAYS)
+        problems = []
+        for name in (README_MD, SETUP_MD, KNOWLEDGE_BASE_MD):
+            for sentence in re.split(r"[。\n]", doc(name)):
+                if "休館" not in sentence or not re.search(r"--schedule(?![ \t]*\d)", sentence):
+                    continue
+                counts = [int(number) for number in re.findall(r"--schedule (\d+)", sentence)]
+                if status_part not in sentence and max(counts, default=0) < CLOSURE_SCHEDULE_ROWS:
+                    problems.append("{0}: {1}".format(name, sentence.strip()))
+        self.assertEqual(problems, [], "件数なしの --schedule は 10 件だけで、休館の行が出ないことがあります")
+
+    def test_the_command_list_of_the_knowledge_base_shows_how_to_see_closures(self):
+        commands = "".join(fenced_blocks(section(doc(KNOWLEDGE_BASE_MD), "## 2.", "## 3.")))
+        self.assertInDoc("--schedule {0}".format(CLOSURE_SCHEDULE_ROWS), commands, KNOWLEDGE_BASE_MD)
+
+
+# -- 時計が飛んだとき（見送り・選び直し）と、壊れた音源を飛ばすこと ------------------------------
+
+#: 再生の直前の遅れが、これより大きい回は鳴らさない（既定の設定）。
+LATE_LIMIT_SECONDS = DEFAULT_CONFIG["schedule"]["catchup_grace_seconds"] + LATE_MARGIN_SECONDS
+
+
+def table_row(text: str, start: str) -> str:
+    """``text`` の中の、``start`` で始まる表の行（無ければ空文字列）。"""
+    return next((line for line in text.splitlines() if line.startswith(start)), "")
+
+
+def _quiet_app(directory: str) -> ChimeApp:
+    """``_app_in`` の、時報音もリポジトリではなく ``directory`` に作るもの。"""
+    return _app_in(directory, time_signal={"output_file": os.path.join(directory, "time_signal.wav")})
+
+
+def _only_history_entry(directory: str) -> dict:
+    entries = History(os.path.join(directory, "history.jsonl")).recent(status.HISTORY_LIMIT)
+    assert len(entries) == 1, entries
+    return entries[0]
+
+
+class ClockJumpInDocsTest(DocTestCase):
+    """時計が飛んだときに画面・ログ・履歴に出るものと、残る限界が、運用の手引きに書いてあること。"""
+
+    def reading_guide(self) -> str:
+        return section(doc(KNOWLEDGE_BASE_MD), "### 3-6.", "\n---\n")
+
+    def troubleshooting(self) -> str:
+        return section(doc(KNOWLEDGE_BASE_MD), "### 4-1.", "### 4-2.")
+
+    def clock_section(self) -> str:
+        return section(doc(KNOWLEDGE_BASE_MD), "### 4-5.", "### 4-6.")
+
+    def test_a_late_broadcast_is_explained_as_the_code_records_it(self):
+        with tempfile.TemporaryDirectory() as directory, logs_enabled():
+            app = _quiet_app(directory)
+            event = _event(app, date(2026, 10, 14), "hourly:11")
+            moment = [event.play_at - timedelta(seconds=30)]
+            build = app.builder.build
+
+            def build_while_the_clock_jumps(chosen):
+                plan = build(chosen)
+                moment[0] = event.play_at + timedelta(seconds=LATE_LIMIT_SECONDS + 30)
+                return plan
+
+            with mock.patch.object(app.scheduler, "now", lambda: moment[0]), \
+                    mock.patch.object(app.scheduler, "sleep_until", return_value=True), \
+                    mock.patch.object(app.builder, "build", build_while_the_clock_jumps), \
+                    self.assertLogs("chime.app", level="WARNING") as captured:
+                app.run_event(event)
+            entry = _only_history_entry(directory)
+
+        line = status.describe_entry(entry, ZONE)
+        label = line.split()[3]
+        self.assertEqual(label, "見送り", line)
+        reading = self.reading_guide()
+        row = table_row(reading, "| {0} |".format(label))
+        self.assertIn("予定の時刻を約 N 分過ぎたため", row)
+        self.assertIn("`late_seconds`", row)
+        self.assertIn("要確認", row)
+        [reason] = [reason for reason in status.attention(status.Status(
+            version="x", now=moment[0], ntp=True, active="active", enabled="enabled",
+            backend="pygame", production=True, history=[entry], upcoming=[],
+            coverage=phrases.Coverage(total=1, missing=[], by_kind={}), zone=ZONE))]
+        self.assertInDoc("| {0} |".format(reason.split("（")[0]), reading, KNOWLEDGE_BASE_MD)
+        [message] = [record.getMessage() for record in captured.records]
+        before, after = message.split(" {0} ".format(LATE_LIMIT_SECONDS + 30))
+        troubleshooting = self.troubleshooting()
+        self.assertInDoc("{0} … {1}".format(before, after.split(": ")[0]), troubleshooting, KNOWLEDGE_BASE_MD)
+        self.assertTrue(table_row(troubleshooting, "| {0}（".format(label)), "4-1 の履歴の表に行がありません")
+        self.assertIn("・{0}・".format(label), table_row(doc(README_MD), "| 放送の履歴 |"))
+
+    def test_a_clock_set_back_is_explained_with_the_message_the_code_logs(self):
+        moment = [datetime(2026, 10, 14, 12, 0, tzinfo=ZONE)]
+        scheduler = Scheduler(DEFAULT_CONFIG["schedule"], ZONE, 3.0, clock=lambda: moment[0])
+        self.assertTrue(scheduler.sleep_until(moment[0]))
+        moment[0] -= timedelta(hours=1)
+        with logs_enabled(), self.assertLogs("chime.scheduler", level="WARNING") as captured:
+            self.assertFalse(scheduler.sleep_until(moment[0]))
+        [message] = [record.getMessage() for record in captured.records]
+        self.assertInDoc(message.replace("3600", "…"), self.troubleshooting(), KNOWLEDGE_BASE_MD)
+
+    def test_the_thresholds_are_the_ones_the_code_uses(self):
+        part = self.clock_section()
+        for needle in ("{0} 秒".format(LATE_LIMIT_SECONDS), "＋ {0} 秒".format(LATE_MARGIN_SECONDS),
+                       "{0:g} 秒より大きく戻".format(CLOCK_BACK_SECONDS)):
+            with self.subTest(needle=needle):
+                self.assertInDoc(needle, part, KNOWLEDGE_BASE_MD)
+        self.assertInDoc("{0} 秒".format(LATE_LIMIT_SECONDS), table_row(doc(README_MD), "| 取りこぼし防止 |"),
+                         README_MD)
+
+    def test_the_limits_that_remain_are_written_as_the_code_behaves(self):
+        # 限界の裏づけ: 違う時刻に鳴らした回はその日は選ばれず、1 日戻すとまた選ばれる
+        moment = [datetime(2026, 10, 14, 11, 59, tzinfo=ZONE)]
+        scheduler = Scheduler(DEFAULT_CONFIG["schedule"], ZONE, 3.0, clock=lambda: moment[0])
+        with tempfile.TemporaryDirectory() as directory:
+            app = _quiet_app(directory)
+            app.state.mark_fired("hourly:12", "2026-10-14")
+
+            def next_chosen():
+                return scheduler.next_event(is_fired=lambda event: app.state.is_fired(event.key, event.day))
+
+            self.assertEqual(next_chosen().key, "hourly:13")
+            moment[0] -= timedelta(days=1)
+            self.assertEqual((next_chosen().key, next_chosen().day), ("hourly:12", "2026-10-13"))
+        part = self.clock_section()
+        for needle in ("再生済み", "--test-hourly 12", "1 日以上", "時刻の同期"):
+            with self.subTest(needle=needle):
+                self.assertInDoc(needle, part, KNOWLEDGE_BASE_MD)
+        self.assertInDoc("4-5", section(doc(KNOWLEDGE_BASE_MD), "### 4-6.", "### 4-7."), KNOWLEDGE_BASE_MD)
+
+
+class BrokenSoundInDocsTest(DocTestCase):
+    """壊れた音源があるときの動き（飛ばす・打ち切る・作り直す）が、文書に書いてあること。"""
+
+    def play_two(self, failure: Exception):
+        """1 つ目の音源が ``failure`` で失敗する 2 つの部品を放送し、``(鳴った部品, 履歴, ログ)`` を返す。"""
+        with tempfile.TemporaryDirectory() as directory, logs_enabled():
+            app = _quiet_app(directory)
+            event = _event(app, date(2026, 10, 14), "hourly:10")
+            sound = os.path.join(directory, "sound.wav")
+            with open(sound, "wb") as handle:
+                handle.write(b"x")
+            played = []
+
+            def play_one(segment):
+                if segment.label == "壊れた部品":
+                    raise failure
+                played.append(segment.label)
+
+            plan = PlaybackPlan(event=event, segments=[Segment(sound, label="壊れた部品"),
+                                                       Segment(sound, label="残りの部品")])
+            with mock.patch.object(app.player, "play_one", play_one), \
+                    self.assertLogs("chime", level="ERROR") as captured:
+                _broadcast(app, event, plan)
+            return played, _only_history_entry(directory), [r.getMessage() for r in captured.records]
+
+    def test_a_skipped_sound_leaves_no_note_and_the_guide_says_where_to_look(self):
+        played, entry, messages = self.play_two(audio.PlaybackError("壊れている"))
+        self.assertEqual(played, ["残りの部品"])
+        line = status.describe_entry(entry, ZONE)
+        self.assertTrue(line.endswith("一部のみ"), line)  # 行末に何も付かない
+        message = next(text for text in messages if "飛ばします" in text).split(": ")[0]
+        reading = section(doc(KNOWLEDGE_BASE_MD), "### 3-6.", "\n---\n")
+        row = table_row(reading, "| 一部のみ |")
+        self.assertIn(message, row)
+        self.assertIn("「要確認」にもならない", row)
+        troubleshooting = section(doc(KNOWLEDGE_BASE_MD), "### 4-1.", "### 4-2.")
+        self.assertInDoc("`{0}: …`".format(message), troubleshooting, KNOWLEDGE_BASE_MD)
+        self.assertTrue(table_row(troubleshooting, "| 一部のみ（行末に何も付かない）"),
+                        "4-1 の履歴の表に行がありません")
+        self.assertIn("飛ばして", table_row(doc(README_MD), "| 壊れた音源 |"))
+
+    def test_a_cut_off_sound_ends_that_broadcast_and_the_documents_say_so(self):
+        played, entry, _ = self.play_two(audio.PlayerFailure("再生が終わらないため打ち切りました"))
+        self.assertEqual((played, entry["result"]), ([], "error"))
+        rows = {
+            KNOWLEDGE_BASE_MD: table_row(doc(KNOWLEDGE_BASE_MD), "| `再生が終わらないため打ち切りました"),
+            SETUP_MD: table_row(section(doc(SETUP_MD), "### 10-8.", "## 11."), "「エラー」で"),
+        }
+        for name, row in rows.items():
+            with self.subTest(doc=name):
+                self.assertIn("残りは鳴ら", row)
+                self.assertNotIn("次へ進", row)
+
+    def test_a_broken_time_signal_is_rebuilt_and_the_guide_says_so(self):
+        with tempfile.TemporaryDirectory() as directory, logs_enabled():
+            path = os.path.join(directory, "time_signal.wav")
+            open(path, "wb").close()
+            with self.assertLogs("chime.timesignal", level="WARNING") as captured:
+                timesignal.ensure_time_signal(path, DEFAULT_CONFIG["time_signal"],
+                                              DEFAULT_CONFIG["audio"]["mixer"])
+            self.assertGreater(os.path.getsize(path), 0)
+        message = captured.records[0].getMessage().split(": ")[0]
+        for start, end in (("### 3-6.", "\n---\n"), ("### 4-1.", "### 4-2.")):
+            with self.subTest(part=start):
+                self.assertInDoc("作り直", table_row(section(doc(KNOWLEDGE_BASE_MD), start, end),
+                                                     "| `{0}`".format(message) if start == "### 4-1."
+                                                     else "| 音源 NG（時報音）"), KNOWLEDGE_BASE_MD)
 
 
 if __name__ == "__main__":

@@ -1029,5 +1029,82 @@ class LookaheadPerformanceTest(unittest.TestCase):
                         self.LIMIT_SECONDS)
 
 
+class SleepUntilClockStepTest(unittest.TestCase):
+    """待っているあいだに時計が戻ったら、待つのをやめる。
+
+    偽の時計は、眠った分だけ時刻と ``time.monotonic`` を進める。``steps`` に「何回目の眠りの
+    あとに、時刻を何秒ずらすか」を入れる（時刻の補正。``monotonic`` は飛ばない）。
+    """
+
+    def setUp(self):
+        self.moment = WEDNESDAY
+        self.ticks = 1000.0
+        self.sleeps = []
+        self.steps = {}
+        self.scheduler = Scheduler(dict(SCHEDULE, max_sleep_seconds=30.0), TZ, 3.0,
+                                   clock=lambda: self.moment)
+        for target, replacement in (("chime.scheduler.time.sleep", self.sleep),
+                                    ("chime.scheduler.time.monotonic", lambda: self.ticks)):
+            patcher = mock.patch(target, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        if len(self.sleeps) > CALL_LIMIT:
+            raise RunawayWait("待機が終わりません")
+        self.ticks += seconds
+        self.moment += timedelta(seconds=seconds + self.steps.get(len(self.sleeps), 0))
+
+    def wait(self, seconds, **kwargs):
+        return self.scheduler.sleep_until(self.moment + timedelta(seconds=seconds), **kwargs)
+
+    def test_a_step_back_ends_the_wait(self):
+        self.steps = {2: -3 * 3600}
+        with logs_enabled(), self.assertLogs("chime.scheduler", level="WARNING") as captured:
+            self.assertFalse(self.wait(100))
+        self.assertTrue(self.scheduler.clock_went_back)
+        self.assertEqual(self.sleeps, [30.0, 30.0])
+        self.assertIn("時計が 10800 秒戻りました", captured.output[0])
+
+    def test_a_step_back_shorter_than_the_slept_time_is_noticed_too(self):
+        self.steps = {1: -20}
+        self.assertFalse(self.wait(100))
+        self.assertEqual(self.sleeps, [30.0])
+
+    def test_small_corrections_do_not_end_the_wait(self):
+        self.steps = {1: -2, 2: -2, 3: 2}
+        self.assertTrue(self.wait(100))
+        self.assertFalse(self.scheduler.clock_went_back)
+
+    def test_a_step_forward_is_not_a_step_back(self):
+        self.steps = {1: 3600}
+        self.assertTrue(self.wait(100))
+        self.assertFalse(self.scheduler.clock_went_back)
+        self.assertEqual(self.sleeps, [30.0])
+
+    def test_a_step_back_between_two_waits_is_reported_once_by_the_next_one(self):
+        self.assertTrue(self.wait(10))
+        self.moment -= timedelta(hours=1)       # 組み立てや再生のあいだに戻った
+        self.sleeps.clear()
+        self.assertFalse(self.wait(10))
+        self.assertEqual(self.sleeps, [])
+        self.assertTrue(self.wait(10))          # 同じずれで、くり返し打ち切らない
+        self.assertFalse(self.scheduler.clock_went_back)
+
+    def test_a_precise_wait_notices_it_too(self):
+        self.steps = {1: -600}
+        self.assertFalse(self.wait(100, precise=True))
+        self.assertTrue(self.scheduler.clock_went_back)
+
+    def test_a_stop_request_is_not_reported_as_a_step_back(self):
+        self.assertTrue(self.wait(10))
+        self.moment -= timedelta(hours=1)
+        stop = threading.Event()
+        stop.set()
+        self.assertFalse(self.wait(10, stop=stop))
+        self.assertFalse(self.scheduler.clock_went_back)
+
+
 if __name__ == "__main__":
     unittest.main()

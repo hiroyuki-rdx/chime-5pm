@@ -1,9 +1,10 @@
 """CI の定義（``.github/workflows/ci.yml``）のテスト。
 
 CI は押してみるまで結果が分からず、定義を間違えても「緑のまま何も調べていない」ことが
-ある。次の 4 点を、ファイルを読んで固定する（通信も、GitHub の実行も使わない）。
+ある。次の 5 点を、ファイルを読んで固定する（通信も、GitHub の実行も使わない）。
 
 * ``test`` ジョブの Python の版に下限の 3.9（と、実機の 3.11）が入っている。
+* ``test`` ジョブは ``ubuntu-24.04`` で動かす。``ubuntu-latest``（26.04）には 3.9 の配布版が無い。
 * ``prerecorded-only`` ジョブに ``--check`` の段がある（合成エンジンの無い環境で、
   設置状態の点検が通ること）。
 * ``scripts/*.sh`` の **どれも** ``bash -n`` で 1 本ずつ構文を調べ、``shellcheck`` にかける。
@@ -216,6 +217,13 @@ class PythonMatrixTest(unittest.TestCase):
     def test_the_matrix_has_a_newer_python_too(self):
         newest = max(tuple(int(part) for part in version.split(".")) for version in self.versions())
         self.assertGreaterEqual(newest, (3, 13))
+
+    def test_the_job_with_the_oldest_python_is_pinned_to_ubuntu_24_04(self):
+        """``ubuntu-latest``（26.04）には 3.9 の配布版が無く、``setup-python`` の段で失敗する。"""
+        runners = [match.group(1) for match in
+                   (re.match(r"^    runs-on:\s*([^\s#]+)", line) for line in job_block(read_ci(), "test"))
+                   if match]
+        self.assertEqual(runners, ["ubuntu-24.04"])
 
     def test_every_version_is_run_even_when_one_fails(self):
         block = "\n".join(job_block(read_ci(), "test"))

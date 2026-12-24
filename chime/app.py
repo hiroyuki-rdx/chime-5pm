@@ -33,6 +33,10 @@ RETRY_SECONDS = 60
 #: 予定が長く空くことがあるので、60 秒ごとには調べず（警告も 1 度だけにして）1 時間おきにする。
 NO_EVENTS_RECHECK_SECONDS = 3600
 
+#: 再生の直前の遅れが、追いかけ再生の猶予（``catchup_grace_seconds``）をこの秒数より超えて
+#: いたら鳴らさない。猶予の内に選んだ回も、組み立て（天気の取得など）のぶんは遅れるので、その余裕。
+LATE_MARGIN_SECONDS = 90
+
 #: 停止要求で再生を打ち切ったときの、再生結果と履歴に残す説明。
 INTERRUPTED_TEXT = "停止要求で中断"
 
@@ -382,17 +386,37 @@ class ChimeApp:
         self._record_skip(event, pause)
         return True
 
+    def _skip_if_late(self, event: Event) -> bool:
+        """再生の時刻を大きく過ぎていたら、鳴らさない記録（履歴）を残して ``True``。
+
+        準備のあいだに時計が進むか、準備（天気の取得など）に時間がかかりすぎると、待機は
+        「時刻を過ぎた」としてすぐ終わる。そのまま鳴らすと、違う時刻に放送してしまう（FR-07）。
+        再生済みの記録は付けない（猶予を過ぎているので選び直されないが、時計が直って時刻が
+        戻れば、その回は鳴る）。
+        """
+        late = (self.scheduler.now() - event.play_at).total_seconds()
+        limit = max(0.0, self.scheduler.grace) + LATE_MARGIN_SECONDS
+        if late <= limit:
+            return False
+        logger.warning("予定の再生時刻を %.0f 秒過ぎているため鳴らしません"
+                       "（時計がずれたか、準備に時間がかかりすぎたと思われます）: %s",
+                       late, event.describe())
+        self._append_history(event, played=0, total=0, result=RESULT_SKIPPED, late_seconds=late,
+                             reason="予定の時刻を約 {0:.0f} 分過ぎたため".format(late / 60))
+        return True
+
     def _wait_for_play_time(self, event: Event) -> bool:
         """再生の時刻まで待つ。鳴らしてよければ ``True``、取りやめたら ``False``。
 
-        取りやめるのは、停止要求があったとき（ログだけ）と、休止の記録が効いたとき
-        （履歴に ``skipped``）。待ち終えたあと、再生の直前にも休止を確かめる。確かめる
-        のは設定タイムゾーンの日付と小さな記録ファイルだけで、時報の「ポーン」を
-        遅らせない（正時直前の最終調整のあいだは、待機の中では確かめない）。
+        取りやめるのは、停止要求があったとき（ログだけ）、時計が戻ったとき（ログだけ。予定を
+        選び直す）、休止の記録が効いたとき、再生の時刻を大きく過ぎていたとき（どちらも履歴に
+        ``skipped``）。休止と遅れは、待ち終えたあと、再生の直前に確かめる。確かめるのは時刻と
+        設定タイムゾーンの日付、小さな記録ファイルだけで、時報の「ポーン」を遅らせない
+        （正時直前の最終調整のあいだは、待機の中では確かめない）。
         """
         woke = self.scheduler.sleep_until(event.play_at, self.stop_event, precise=True,
                                           interrupt=self._paused_for(event))
-        if not woke and not self.stop_event.is_set():
+        if not woke and not self.stop_event.is_set() and not self.scheduler.clock_went_back:
             # 待っている途中で休止の記録が効いた。
             if self._skip_if_paused(event):
                 return False
@@ -400,21 +424,29 @@ class ChimeApp:
             # しまわないよう、待ちの続きをする（こんどは休止では打ち切らない）。
             woke = self.scheduler.sleep_until(event.play_at, self.stop_event, precise=True)
         if not woke:
-            logger.info("停止要求のため再生を中止しました: %s", event.describe())
+            if self.scheduler.clock_went_back:
+                logger.info("時計が戻ったため、この回の準備をやめて予定を選び直します: %s", event.describe())
+            else:
+                logger.info("停止要求のため再生を中止しました: %s", event.describe())
             return False
-        return not self._skip_if_paused(event)
+        return not (self._skip_if_paused(event) or self._skip_if_late(event))
 
     def run_event(self, event: Event) -> None:
         """イベント 1 件を準備・再生し、再生済みとして記録する。
 
         組み立てが失敗しても、最小のプラン（時報音／閉館アナウンスと蛍の光）
-        で鳴らす。選んだひとことは、再生できたときだけ記録する（鳴らせな
-        かった文を「使った」ことにしない）。再生済みの記録は、再生に失敗
-        しても付ける（無限にやり直さない）。再生したあとは、結果を履歴にも
-        残す（``--dry-run`` を除く。書けなくても放送には影響しない）。
+        で鳴らす。選んだひとことは、放送で音が出たときに記録する（1 つも鳴らせ
+        なかった放送の文は「使った」ことにしない。一部の音源を飛ばした放送では、
+        飛ばしたのがひとことでも記録する。壊れた声の文を、すぐまた選ばないため）。
+        再生済みの記録は、再生に失敗しても付ける（無限にやり直さない）。再生した
+        あとは、結果を履歴にも残す（``--dry-run`` を除く。書けなくても放送には
+        影響しない）。
 
         休止（「今日だけ止める」）は、組み立てる直前と、再生する直前に確かめる。止めて
-        いたら鳴らさず、再生済みの記録も付けず、履歴に ``skipped`` を残して戻る。
+        いたら鳴らさず、再生済みの記録も付けず、履歴に ``skipped`` を残して戻る。再生の
+        時刻を大きく過ぎていたとき（準備のあいだに時計が進んだ、または準備に時間が
+        かかりすぎた）も同じ。待っているあいだに時計が戻ったときは、何も残さずに戻る
+        （呼び出し側が予定を選び直す）。
         停止要求で再生を途中で止めたときは、再生済みの記録を付ける（やり直すと、
         同じ放送を頭から鳴らし直してしまう）。ただし、音を出す前に止まったとき
         （``PlayOutcome.started`` が偽。デバイスを開く前に停止要求が届いた）は、何も
@@ -512,7 +544,8 @@ class ChimeApp:
 
         待っている途中で休止の記録が書き換わったら（現地の ``--pause-today`` や
         ``--pause-off``）待つのをやめて、予定を選び直す。変化の基準は、休止の記録を
-        読む前に取り直す（読んだあとに取ると、その間の書き換えを見逃す）。
+        読む前に取り直す（読んだあとに取ると、その間の書き換えを見逃す）。時計が
+        戻ったときも同じ（``sleep_until`` が打ち切って、ログに残す）。
         """
         self.pause.changed()
         event = self._next_pending_event()
@@ -523,7 +556,7 @@ class ChimeApp:
 
         if not self.scheduler.sleep_until(event.prepare_at, self.stop_event,
                                           interrupt=self.pause.changed):
-            if not self.stop_event.is_set():
+            if not self.stop_event.is_set() and not self.scheduler.clock_went_back:
                 logger.info("休止の記録が変わりました。予定を選び直します。")
             return None
 

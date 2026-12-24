@@ -408,6 +408,105 @@ class SelectPlayableTest(unittest.TestCase):
         self.assertEqual(player.played, [self.first])
 
 
+class BrokenPlayer(RecordingPlayer):
+    """``broken`` に挙げたパスだけ、再生に失敗する。"""
+
+    def __init__(self, broken, error=None, settings=None):
+        super().__init__(settings or AUDIO)
+        self.broken = broken
+        self.error = error or PlaybackError("壊れています")
+
+    def play_one(self, segment):
+        if segment.path in self.broken:
+            raise self.error
+        super().play_one(segment)
+
+
+class SegmentFailureTest(unittest.TestCase):
+    """1 つの音源が再生できなくても、残りは鳴らす（壊れたファイル 1 つで全部を無音にしない）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = [make_wav(os.path.join(self.tmp.name, name))
+                      for name in ("1.wav", "2.wav", "3.wav")]
+        self.segments = [Segment(path) for path in self.paths]
+
+    def test_the_broken_segment_is_skipped_and_logged_with_the_file_name(self):
+        first, second, third = self.paths
+        for broken in self.paths:
+            with self.subTest(broken=os.path.basename(broken)):
+                player = BrokenPlayer([broken])
+                with captured_logs() as found:
+                    self.assertEqual(player.play(self.segments), 2)
+                self.assertEqual(player.played, [p for p in self.paths if p != broken])
+                self.assertEqual((player.opened, player.closed), (1, 1))
+                self.assertEqual([level for level, _ in found], ["ERROR"])
+                self.assertIn(broken, found[0][1])
+
+    def test_an_os_error_is_a_failure_of_that_segment_too(self):
+        player = BrokenPlayer([self.paths[0]], error=PermissionError("読めない"))
+        with captured_logs() as found:
+            self.assertEqual(player.play(self.segments), 2)
+        self.assertIn("PermissionError", found[0][1])
+
+    def test_a_failure_of_the_player_or_an_unexpected_one_still_ends_the_broadcast(self):
+        # 再生する側の失敗や、設定・プログラムの誤りは、音源を飛ばしても直らないので今までどおり。
+        for error in (audio.PlayerFailure("再生する側"), ValueError("想定外")):
+            with self.subTest(error=type(error).__name__):
+                player = BrokenPlayer([self.paths[1]], error=error)
+                with self.assertRaises(type(error)):
+                    player.play(self.segments)
+                self.assertEqual(player.played, self.paths[:1])
+                self.assertEqual(player.closed, 1)
+
+    def test_nothing_playable_raises_the_first_failure_and_closes_the_device(self):
+        errors = [PlaybackError("一つ目"), PlaybackError("二つ目"), PlaybackError("三つ目")]
+
+        class AllBroken(RecordingPlayer):
+            def play_one(self, segment):
+                self.played.append(segment.path)
+                raise errors[len(self.played) - 1]
+
+        player = AllBroken(AUDIO)
+        with captured_logs() as found, self.assertRaises(PlaybackError) as caught:
+            player.play(self.segments)
+        self.assertIs(caught.exception, errors[0])
+        self.assertEqual(player.played, self.paths)  # 後ろの部品も試している
+        self.assertEqual(player.closed, 1)
+        self.assertEqual(len(found), 3)
+
+    def test_the_gap_is_waited_after_a_skipped_segment_too(self):
+        sleeps = []
+        player = BrokenPlayer([self.paths[0]], settings=dict(AUDIO, gap_ms=250))
+        player._sleep = sleeps.append
+        player.play(self.segments)
+        self.assertEqual(sleeps, [0.25, 0.25])
+
+    def test_a_stop_after_a_skipped_segment_counts_only_what_was_heard(self):
+        stop = threading.Event()
+        player = BrokenPlayer([self.paths[0]], settings=dict(AUDIO, gap_ms=250))
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 2:  # 2 つ目（鳴った）のあとの間隔で停止要求
+                stop.set()
+
+        player._sleep = sleep
+        with self.assertRaises(PlaybackInterrupted) as caught:
+            player.play(self.segments, stop=stop)
+        self.assertEqual((caught.exception.played, caught.exception.started), (1, True))
+
+    def test_a_stop_after_only_failures_says_nothing_was_started(self):
+        stop = threading.Event()
+        player = BrokenPlayer([self.paths[0]], settings=dict(AUDIO, gap_ms=250))
+        player._sleep = lambda seconds: stop.set()
+        with self.assertRaises(PlaybackInterrupted) as caught:
+            player.play(self.segments, stop=stop)
+        self.assertEqual((caught.exception.played, caught.exception.started), (0, False))
+
+
 class MockPlayerTest(unittest.TestCase):
     def test_plays_without_sound(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1415,6 +1514,55 @@ class PygamePlayerCleanupTest(PygamePlayerTestCase):
         self.assertEqual(self.mixer.names().count("quit"), 1)
 
 
+class PygamePlayerBrokenSourceTest(PygamePlayerTestCase):
+    """壊れた音源では、実機の pygame は ``load`` / ``play`` で ``pygame.error``
+    （``RuntimeError`` の子。空の WAV なら「Unknown WAVE format」）を出す。"""
+
+    def break_call(self, name, broken):
+        real = getattr(self.mixer.music, name)
+        loaded = []
+        real_load = self.mixer.music.load
+
+        def load(path):
+            loaded.append(path)
+            if name == "load" and path == broken:
+                raise RuntimeError("Unknown WAVE format")
+            real_load(path)
+
+        def play(*args, **kwargs):
+            if loaded[-1] == broken:
+                raise RuntimeError("Unknown WAVE format")
+            real(*args, **kwargs)
+
+        self.mixer.music.load = load
+        if name == "play":
+            self.mixer.music.play = play
+
+    def test_the_other_segments_are_still_played(self):
+        for name in ("load", "play"):
+            with self.subTest(call=name):
+                self.mixer = FakeMixer()
+                self.break_call(name, self.first)
+                with captured_logs() as found:
+                    self.assertEqual(self.make_player().play(
+                        [Segment(self.first), Segment(self.second)]), 1)
+                self.assertEqual(self.mixer.names().count("play"), 1)
+                self.assertEqual(self.mixer.names().count("quit"), 1)
+                self.assertIn(self.first, found[0][1])
+                self.assertIn("Unknown WAVE format", found[0][1])
+
+    def test_only_broken_sources_is_a_playback_error_naming_the_file(self):
+        for name in ("load", "play"):
+            with self.subTest(call=name):
+                self.mixer = FakeMixer()
+                self.break_call(name, self.first)
+                with captured_logs(), self.assertRaises(PlaybackError) as caught:
+                    self.make_player().play([Segment(self.first)])
+                self.assertIn(self.first, str(caught.exception))
+                self.assertIn("Unknown WAVE format", str(caught.exception))
+                self.assertEqual(self.mixer.calls[-2:], [("stop",), ("quit",)])
+
+
 class PygamePlayerMixerInitTest(PygamePlayerTestCase):
     """``mixer.init`` に渡す引数。buffer=4096 などの値が実機の音切れ対策なので、固定しておく。"""
 
@@ -1755,6 +1903,33 @@ class ReapedChildMixin(object):
         """子が回収済み（ゾンビで残っていない）こと。回収済みなら、もう一度 waitpid しても子がいない。"""
         with self.assertRaises(ChildProcessError):
             os.waitpid(process.pid, os.WNOHANG)
+
+
+class CommandPlayerBrokenSourceTest(WarnOnceTestCase):
+    """再生コマンドが 1 つの音源で失敗しても（壊れたファイルなど）、残りは鳴らす。"""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = [os.path.join(self.tmp.name, name) for name in ("bad.mp3", "good.mp3")]
+        for path in self.paths:
+            with open(path, "wb") as handle:
+                handle.write(b"x")
+        code = "import sys; sys.exit(1 if sys.argv[1].endswith('bad.mp3') else 0)"
+        self.player = CommandPlayer(dict(AUDIO, commands={
+            ".mp3": [sys.executable, "-c", code, "{path}"]}))
+
+    def test_the_other_segments_are_still_played(self):
+        with captured_logs() as found:
+            self.assertEqual(self.player.play([Segment(path) for path in self.paths]), 1)
+        self.assertEqual([level for level, _ in found], ["ERROR"])
+        self.assertIn(self.paths[0], found[0][1])
+
+    def test_only_broken_sources_is_a_playback_error(self):
+        with captured_logs(), self.assertRaises(PlaybackError) as caught:
+            self.player.play([Segment(self.paths[0])])
+        self.assertIn("終了コード 1", str(caught.exception))
 
 
 class CommandPlayerProcessTest(ReapedChildMixin, WarnOnceTestCase):

@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 
 from . import buildinfo, env
 from .check import describe_pause, display_width, pad, pause_record_unusable, prerecorded_coverage
-from .history import RESULT_INTERRUPTED, RESULT_SKIPPED, History
+from .history import RESULT_INTERRUPTED, RESULT_PARTIAL, RESULT_SKIPPED, History
 from .pause import Pause
 from .phrases import Coverage, CoverageTooLarge, coverage
 from .scheduler import WEEKDAY_NAMES, Event, Scheduler, format_events
@@ -66,6 +66,8 @@ PAUSE_UNUSABLE_NOTE = "（休止の記録を使えません。--check で確か�
 _KIND_LABELS = {"hourly": "時報", "closing": "閉館放送"}
 _RESULT_LABELS = {"ok": "成功", "partial": "一部のみ", "failed": "失敗", "error": "エラー",
                   RESULT_SKIPPED: "止めていた", RESULT_INTERRUPTED: "中断"}
+#: 予定の時刻を大きく過ぎていて鳴らさなかった回（``skipped`` に ``late_seconds``）の表示。
+_LATE_LABEL = "見送り"
 #: 履歴の結果のうち、「放送が失敗した」と数えるもの。
 _FAILED_RESULTS = ("failed", "error")
 
@@ -149,12 +151,20 @@ class Status:
     def last_broadcast(self) -> Optional[Mapping[str, Any]]:
         """直近の放送の履歴。休止で鳴らさなかった記録（``skipped``）は飛ばす。
 
-        止めていた日の記録が、その前の放送の失敗を隠してしまわないようにする。
+        止めていた日の記録が、その前の放送の失敗を隠してしまわないようにする。予定の時刻を
+        大きく過ぎて見送った回（``late_seconds`` がある）は、鳴るはずの放送なので飛ばさない。
         """
         for entry in self.history:
-            if isinstance(entry, Mapping) and entry.get("result") != RESULT_SKIPPED:
+            if isinstance(entry, Mapping) and (
+                    entry.get("result") != RESULT_SKIPPED or _is_late_skip(entry)):
                 return entry
         return None
+
+    @property
+    def last_late(self) -> bool:
+        """直近の放送が、予定の時刻を大きく過ぎていたために見送られたか。"""
+        last = self.last_broadcast
+        return last is not None and _is_late_skip(last)
 
     @property
     def last_failed(self) -> bool:
@@ -179,6 +189,12 @@ class Status:
             return False
         missing = last.get("missing")
         return isinstance(missing, list) and bool(missing)
+
+    @property
+    def last_skipped_parts(self) -> bool:
+        """直近の放送で、再生できずに飛ばした音源があるか（残りは鳴っている）。"""
+        last = self.last_broadcast
+        return last is not None and _has_skipped_parts(last)
 
     @property
     def last_degraded(self) -> bool:
@@ -338,9 +354,18 @@ def attention(status: Status) -> List[str]:
         reasons.append("直近の放送は、停止要求で途中で止まりました"
                        "（サービスの停止や再起動と重なったと思われます。下の「直近の放送」を参照。"
                        "次の放送が最後まで鳴れば、この表示は消えます）")
+    elif status.last_late:
+        reasons.append("直近の放送は、予定の時刻を大きく過ぎていたため鳴らしていません"
+                       "（時計がずれたか、準備に時間がかかりすぎたと思われます。現在時刻と時刻の同期、"
+                       "ネットワーク（天気の取得）のログ journalctl -u {0} を確かめてください。"
+                       "次の放送が鳴れば、この表示は消えます）".format(SERVICE_NAME))
     elif status.last_missing:
         reasons.append("直近の放送で、音源ファイルが無くて鳴らせなかった部分があります"
                        "（下の「直近の放送」を参照。--check で確認）")
+    elif status.last_skipped_parts:
+        reasons.append("直近の放送で、再生できずに飛ばした音源があります"
+                       "（「直近の放送」を参照。--check で確認。どの音源かは journalctl -u {0} の"
+                       "「再生できない音源を飛ばします」の行で分かります）".format(SERVICE_NAME))
     elif status.last_degraded:
         reasons.append("直近の放送は、内容を組み立てられず簡易の内容で鳴りました"
                        "（時刻アナウンスやひとことが入っていません。下の「直近の放送」を参照。"
@@ -472,7 +497,7 @@ def describe_entry(entry: Mapping[str, Any], tz: Optional[tzinfo] = None) -> str
     raw_kind = entry.get("kind", "?")
     kind = _KIND_LABELS.get(str(raw_kind), _plain(raw_kind))
     result = _plain(entry.get("result", "?"))
-    label = _RESULT_LABELS.get(result, result)
+    label = _LATE_LABEL if _is_late_skip(entry) else _RESULT_LABELS.get(result, result)
     line = "{0}  {1}  {2}".format(_entry_time(entry, tz), pad(kind, 8), pad(label, 8)).rstrip()
     return line + _entry_notes(entry)
 
@@ -512,11 +537,27 @@ def _is_count(value: Any) -> bool:
     return type(value) is int and value >= 0
 
 
+def _is_late_skip(entry: Mapping[str, Any]) -> bool:
+    """予定の時刻を大きく過ぎていて鳴らさなかった記録か（休止の ``skipped`` と区別する）。"""
+    return entry.get("result") == RESULT_SKIPPED and _is_count(entry.get("late_seconds"))
+
+
+def _has_skipped_parts(entry: Mapping[str, Any]) -> bool:
+    """再生のときに飛ばした音源がある記録か（``partial`` で ``played < total``）。
+
+    無音の文言や積めなかった部品は件数に入らない（``played == total`` になる）。件数の無い
+    古い行は数えない。
+    """
+    played, total = entry.get("played"), entry.get("total")
+    return (entry.get("result") == RESULT_PARTIAL
+            and _is_count(played) and _is_count(total) and played < total)
+
+
 def _entry_notes(entry: Mapping[str, Any]) -> str:
     """結果の補足（止めた理由・エラーの説明・鳴らせた数・簡易の内容で放送・欠けた音源・無音だった文言）。
 
-    止めた理由（``reason``）は文字列のときだけ。鳴らせた数は、停止要求で中断した放送にだけ添える
-    （どこまで鳴ったかが分かる）。
+    止めた理由（``reason``）は文字列のときだけ。鳴らせた数は、停止要求で中断した放送（どこまで
+    鳴ったかが分かる）と、音源を飛ばした放送（「一部のみ」の理由が分かる）に添える。
     """
     notes = []
     if isinstance(entry.get("reason"), str) and entry["reason"]:
@@ -526,6 +567,8 @@ def _entry_notes(entry: Mapping[str, Any]) -> str:
     if (entry.get("result") == RESULT_INTERRUPTED
             and _is_count(entry.get("played")) and _is_count(entry.get("total"))):
         notes.append("{0}/{1} 件を鳴らして停止".format(entry["played"], entry["total"]))
+    if _has_skipped_parts(entry):
+        notes.append("{0}/{1} 件を再生".format(entry["played"], entry["total"]))
     if entry.get("degraded") is True:
         notes.append(DEGRADED_NOTE)
     notes.extend(_listed_note("欠けた音源", entry.get("missing"), MISSING_LIMIT))

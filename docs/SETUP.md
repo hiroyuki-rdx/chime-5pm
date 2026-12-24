@@ -28,8 +28,13 @@ SD カードへの OS 書き込みから、放送が自動で流れる状態に�
 
 ### 1-2. OS を選ぶ
 
-`OS を選ぶ` → `Raspberry Pi OS (other)` → **`Raspberry Pi OS Lite (32-bit)`**
+書き込むのは、**Bookworm（Debian 12）版の Raspberry Pi OS Lite（32-bit）** です。Raspberry Pi OS の標準は次の版の Trixie（Debian 13）に変わったので、名前に `Legacy` が付かない Lite (32-bit) を選ぶと Trixie が書き込まれます。
 
+`OS を選ぶ` → `Raspberry Pi OS (other)` → **名前に `Legacy`・`32-bit`・`Lite` が付くもの**
+
+一覧の名前と並びは、Imager の版や時期で変わります。名前か説明に **Bookworm**（Debian 12）とあることを確かめてから選んでください。書き込んだあとにも、本当に Bookworm かを確かめます（2 章）。
+
+> **Bookworm を選ぶ理由:** 本システムとこの手順書は Bookworm を前提にしています。Trixie では、この手順を通して確かめていません。
 > **Lite を選ぶ理由:** デスクトップ環境を載せないことで、RAM 1GB の本機に余裕が生まれ、音飛びの原因だったリソース不足を根本から避けられます。
 > **32bit を選ぶ理由:** 64bit 版はメモリ消費が相対的に大きく、RAM 1GB の本機には不利なためです。
 
@@ -96,7 +101,15 @@ ssh pi@campus-chime.local
 # ssh pi@192.168.x.x
 ```
 
-接続できたら OS を最新にします。
+接続できたら、まず書き込んだ OS の版を確かめます。
+
+```bash
+grep VERSION_CODENAME /etc/os-release
+```
+
+`VERSION_CODENAME=bookworm` と出れば OK です。`trixie` など別の名前が出たら、1 章に戻って Bookworm 版を書き込み直してください（`apt full-upgrade` をしても、版は変わりません）。
+
+次に、OS を最新にします。
 
 ```bash
 sudo apt update
@@ -134,33 +147,31 @@ System clock synchronized: yes
 
 ### 4-1. 出力先を選ぶ
 
-**3.5mm ジャックのスピーカーを使う場合**
-
-```bash
-sudo raspi-config nonint do_audio 1
-```
-
-**USB スピーカーを使う場合**
-
-まず認識されているカード番号を調べます。
+まず、認識されているサウンドのカードの番号を調べます（3.5mm ジャックでも USB スピーカーでも同じです）。
 
 ```bash
 aplay -l
 ```
 
 ```
-card 0: Headphones [bcm2835 Headphones], ...
-card 1: Device [USB Audio Device], ...     ← これが USB スピーカー
+card 0: vc4hdmi [vc4-hdmi], ...
+card 1: Headphones [bcm2835 Headphones], ...   ← これが 3.5mm ジャック
+card 2: Device [USB Audio Device], ...         ← これが USB スピーカー
 ```
 
-USB 側（この例では `card 1`）を既定にします。
+番号と並びは、本機の構成によって違います（上は一例です）。**鳴らしたいスピーカーの行**の番号を控えてください。3.5mm ジャックなら `bcm2835 Headphones` の行、USB スピーカーならその機器の名前の行です。
+
+次の 1 行目の `番号` を、控えた数字に書き換えてから実行し、そのカードを既定にします。
 
 ```bash
-sudo tee /etc/asound.conf >/dev/null <<'EOF'
-defaults.pcm.card 1
-defaults.ctl.card 1
+card=番号   # ← aplay -l で調べた数字に書き換える
+sudo tee /etc/asound.conf >/dev/null <<EOF
+defaults.pcm.card $card
+defaults.ctl.card $card
 EOF
 ```
+
+> `~/.asoundrc` があると、`/etc/asound.conf` より優先されます。以前に `raspi-config` で音の出力先を選んだことがある場合は、このファイルができています（Bookworm の Lite では、`raspi-config nonint do_audio` の後ろの数字は「3.5mm か HDMI か」ではなくカードの番号で、実行した利用者の `~/.asoundrc` に書かれます）。`mv ~/.asoundrc ~/.asoundrc.old` で退避してください。
 
 ### 4-2. 音量を上げる
 
@@ -190,7 +201,11 @@ speaker-test -t sine -f 440 -c 2 -l 1
 
 ## 5. 本体を導入する
 
+Lite には `git` が入っていないことがあるので、先に入れてから取得します。
+
 ```bash
+sudo apt update
+sudo apt install -y git
 git clone https://github.com/hiroyuki-rdx/chime-5pm.git /home/pi/campus-chime
 cd /home/pi/campus-chime
 bash scripts/setup.sh
@@ -316,6 +331,8 @@ python3 campus_chime.py --schedule
 
 「再生開始」が正時より 3 秒前になっているのは、**長音「ポーン」が正時ちょうどに鳴る**ようにするためです。
 
+件数を付けない `--schedule` が出すのは、次の 10 件（平日 1 日あまり）です。もっと先まで見るときは、`--schedule 100` のように件数を付けます。
+
 休館日（`schedule.closures`）がある日は、その日の予定が並ばず、代わりに「休館 日付（曜日） 名前」の行が入ります。「今日だけ止める」（7 章）で止めているあいだは、いちばん上に「止めています: …」と理由が出て、予定は休止が明けてから数えます（止めているあいだの放送は鳴らないので、並べると鳴るように見えてしまうため）。次は、7 章の休館日の例（11/02 が学園祭）を設定したうえで、10/30 の昼に `--pause-today --reason 点検` で止めたときの `--schedule 5` です（休止が明けた次の予定は、11/02 が休館日なので 11/03 の 10 時です）。
 
 ```
@@ -353,14 +370,14 @@ python3 campus_chime.py --status
 
 ## 7. 設定を変える
 
-時刻・曜日・休館日・音量・読み上げ文言・天気の地域は **`config.json` の編集だけ**で変更できます（コードを触る必要はありません）。今日だけ・数日だけ放送を止めるのは設定ではなくコマンドです（「今日だけ・数日だけ止める」）。
+時刻・曜日・休館日・音量・読み上げ文言・天気の地域は **`config.json` の編集**で変更できます（コードを触る必要はありません）。ただし、読み上げる言葉が増える・変わる変更（時報の時間帯を 10〜16 時の外へ広げる、文言や天気の地点を変える）は、あわせて PC で音声の作り直しが要ります（8 章）。今日だけ・数日だけ放送を止めるのは設定ではなくコマンドです（「今日だけ・数日だけ止める」）。
 
 ```bash
 cd /home/pi/campus-chime
 nano config.json
 python3 campus_chime.py --check      # 書き間違いの点検（鳴らさない）
 sudo systemctl restart campus_chime.service
-python3 campus_chime.py --schedule   # 反映されたか確認
+python3 campus_chime.py --schedule   # 反映されたか確認（次の 10 件だけ。休館日の確かめ方は下の「休館日を決める」）
 ```
 
 `--check` の「設定」の節は、知らないキー（綴りの違い。近いキーがあれば「もしかして …?」と出します）・廃止したキー・範囲外や型違いの値・存在しないタイムゾーン名などを見つけます。結果は 2 通りです。**NG** は、サービスがその値では動けないもの（存在しないタイムゾーン名、1 秒未満の待機時間、読めない数値など）で、サービスの起動時にその項目**だけ**を既定値へ置き換えて動かします（放送は止まらず、ログに ERROR で残ります）。**警告**は、サービスが動けはするが、書いた意図とは違う動きになるもの（鳴らない時刻、曜日の書き間違い、`null` にした節など）で、**置き換えずに、書いたとおりに動きます**。警告の行は、「直し方」を見て自分で直してください（どの値が NG で、どの値が警告かは、[SPECIFICATION.md](SPECIFICATION.md) 3.5 章にあります）。`config.json` が JSON として読めないとき（引用符やカンマの書き間違い、UTF-8 以外での保存）は、原因を日本語で表示して終了コード 2 になります。読めないまま再起動するとサービスが起動できないので、直してから再起動してください。
@@ -371,13 +388,15 @@ python3 campus_chime.py --schedule   # 反映されたか確認
 
 ### よくある変更
 
-**時報の時間帯を変える（例: 9 時〜17 時）**
+**時報の時間帯を変える（例: 11 時〜15 時）**
 
 ```json
-{ "schedule": { "hourly": { "start_hour": 9, "end_hour": 17 } } }
+{ "schedule": { "hourly": { "start_hour": 11, "end_hour": 15 } } }
 ```
 
-（9 時は読み上げエンジンが誤読しやすい時刻の一つですが、既定の `hour_readings` で正しく読めるよう対策済みです）
+時刻の読み上げの声を作り置きしてあるのは、**10〜16 時の分だけ**です。この範囲の内側で変えるのは、`config.json` の編集だけで済みます。
+
+**範囲の外（9 時や 17 時など）へ広げると、広げた時刻は時刻の読み上げだけが無音になります**（時報音とひとことは鳴ります）。広げるときは、Pi の `config.json` を PC に持ってきて `--config` で渡し、音声を作り直してから Pi へ取り込みます（8 章）。声が足りないあいだは、`python3 campus_chime.py --check` の「作り置き」が `NG` になり、声の無い文言が出ます。
 
 **お昼の時報だけ止める**
 
@@ -392,6 +411,8 @@ python3 campus_chime.py --schedule   # 反映されたか確認
 ```json
 { "schedule": { "closing": { "hour": 17, "minute": 0 } } }
 ```
+
+閉館放送の言葉は、`assets/announce.wav` という 1 つの録音（「午後五時をお知らせするのだ。とっとと帰るのだ」）です。時刻の設定を変えても、**言葉は変わりません**。時刻に合わせて言葉も変えるには、**新しい `announce.wav` が要ります**（`scripts/generate_voicevox.py` はこのファイルを作りません）。PC の VOICEVOX で作って `assets/announce.wav` を差し替え、commit・push してから、Pi で更新します（9 章 A）。Pi の上で直接上書きすると、`update.sh` が「手元の変更」として止まります。
 
 **土曜日も鳴らす**（月=0 / 火=1 / 水=2 / 木=3 / 金=4 / 土=5 / 日=6）
 
@@ -414,11 +435,11 @@ python3 campus_chime.py --schedule   # 反映されたか確認
     ] } } }
 ```
 
-書いた日は、時報も閉館放送も鳴りません。`dates` は 1 日ずつ（`{ "date": …, "name": … }` でも、日付の文字だけ `"2026-11-04"` でもかまいません）、`ranges` は期間（`from` と `to`。両端の日を含みます）です。`name` は省けます（書くと、`--schedule` に「休館 2026-11-02（月） 学園祭」、`--status` に「休館: 学園祭」と出ます）。日付は半角の `YYYY-MM-DD` で書きます。土日のように元から鳴らない日を書いても、何も起きません。
+書いた日は、時報も閉館放送も鳴りません。`dates` は 1 日ずつ（`{ "date": …, "name": … }` でも、日付の文字だけ `"2026-11-04"` でもかまいません）、`ranges` は期間（`from` と `to`。両端の日を含みます）です。`name` は省けます（書くと、予定の一覧の「休館 2026-11-02（月） 学園祭」の行と、`--status` の「休館: 学園祭」に、その名前が出ます）。日付は半角の `YYYY-MM-DD` で書きます。土日のように元から鳴らない日を書いても、何も起きません。
 
 **祝日は自動では休みません。** 祝日も開館するため、祝日でも平日なら鳴ります（上の例の 11/03 は文化の日ですが、書いていないので鳴ります）。祝日に休むときは、その日を `dates` に書いてください。
 
-書き方の正しくない項目（日付の形が違う、`from` が `to` より後、など）は、**その項目だけ**を使わず、その日はいつもどおり鳴ります（放送が止まる側には倒れません）。`python3 campus_chime.py --check` の「設定」に警告が出るので、「直し方」に従って直してください。`dates` と `ranges` は配列なので、`config.json` では丸ごと置き換わります（あとから足すときは、これまでの分も書きます）。反映には再起動が要ります。反映されたかは、`--schedule` に「休館 2026-11-02（月） 学園祭」のような行が出るかで確かめます（6-3）。
+書き方の正しくない項目（日付の形が違う、`from` が `to` より後、など）は、**その項目だけ**を使わず、その日はいつもどおり鳴ります（放送が止まる側には倒れません）。`python3 campus_chime.py --check` の「設定」に警告が出るので、「直し方」に従って直してください。`dates` と `ranges` は配列なので、`config.json` では丸ごと置き換わります（あとから足すときは、これまでの分も書きます）。反映には再起動が要ります。反映されたかは、`python3 campus_chime.py --status` の「休館日（今後 14 日）」か、`python3 campus_chime.py --schedule 100` の「休館 2026-11-02（月） 学園祭」のような行で確かめます（6-3）。件数を付けないと 10 件（平日 1 日あまり）だけなので、先の休館日の行は出ません。100 件で平日 12 日分ほどです。それより先の日は、件数を増やします（例: `--schedule 1000`）。
 
 休館日も「今日だけ止める」も、日付は**鳴る予定の日（正時の日）**で決めます。時報を 0 時から鳴らす設定（`start_hour` を 0 にした場合）の 0 時の時報は、「ポーン」を正時に合わせるため前の日の 23:59:57 に鳴り始めますが、翌日の放送として扱います。前の日だけを休館日や休止にしても、翌日の 0 時の時報は鳴ります（止めるには、翌日を休館日や休止にします）。
 
@@ -633,7 +654,7 @@ python3 campus_chime.py --check
 
 読み上げる文言はすべて VOICEVOX:ずんだもんの声で作り置きしてリポジトリに同梱してあり、Pi 上では再生するだけです（VOICEVOX ENGINE は Pi 3B 上で常時動かすには重すぎるため）。
 
-**文言を変えたとき**（語尾、ひとこと、天気の地点や読み上げ項目など）は、**PC 側で作り置きを作り直す必要があります**。作り直さないと、変えた文言だけ無音になります（時報音・蛍の光・他の文言は鳴ります）。
+**文言を変えたとき**（語尾、ひとこと、天気の地点や読み上げ項目、時報の時間帯を 10〜16 時の外へ広げた、など）は、**PC 側で作り置きを作り直す必要があります**。作り直さないと、変えた文言だけ無音になります（時報音・蛍の光・他の文言は鳴ります）。
 
 1. PC で VOICEVOX ENGINE を起動する（エンジンが `http://127.0.0.1:50021` で待ち受けます）。Docker で起動する場合は例えば次のようにします。
 
@@ -730,12 +751,13 @@ python3 campus_chime.py --test-hourly
 
 | 変えたもの | 必要な作業 |
 |---|---|
-| コード・設定値（時刻、曜日、音量など） | **A だけ**（Pi で `bash scripts/update.sh`） |
+| コード・設定値（10〜16 時の内側の時報の時間帯、閉館の時刻、曜日、音量など） | **A だけ**（Pi で `bash scripts/update.sh`） |
 | **読み上げる文言** | **B → A の順**（PC で音声を作り直してから Pi へ） |
 
 「読み上げる文言を変えた」には次が含まれます。うっかり踏みやすいのは**天気の地点**です。
 
 - 時刻アナウンスの言い回し（`time_signal.announce_template` / `noon_template`）
+- 時報の時間帯を 10〜16 時の外へ広げた（`schedule.hourly.start_hour` / `end_hour`）
 - ひとこと（`assets/quotes.json`）
 - 天気の文（`weather.sentence_*`）や**読み上げる地点**（`weather.open_meteo.locations`）
 - 事前生成の範囲（`weather.prerecord`）
@@ -962,9 +984,13 @@ speaker-test -t sine -f 440 -c 2 -l 1
 
 ```bash
 aplay -l                     # デバイスが見えているか
+cat /etc/asound.conf         # 既定のカードの番号が、上の aplay -l のスピーカーの番号と合っているか
+cat ~/.asoundrc              # これがあると /etc/asound.conf より優先される（「No such file」なら無いので正常）
 alsamixer                    # ミュート（MM 表示）になっていないか
 grep dtparam=audio /boot/firmware/config.txt   # dtparam=audio=on になっているか
 ```
+
+`~/.asoundrc` が別のカードを指しているときは、`mv ~/.asoundrc ~/.asoundrc.old` で退避してから、もう一度 `speaker-test` を試します。`/etc/asound.conf` の番号が合わないとき（スピーカーのつなぎ方を変えたときなど）は、4-1 をやり直します。
 
 `dtparam=audio=on` が無い／コメントアウトされている場合は追記して再起動します。
 
@@ -1221,7 +1247,8 @@ python3 campus_chime.py --test-hourly 12
 - [ ] `python3 campus_chime.py --check` の末尾が「結果: すべて OK です。」（警告だけなら内容を確かめる）
 - [ ] `python3 campus_chime.py --status` の末尾が「気になる点は見つかりませんでした。」で、「サービス」が「動作中」、「自動起動」が「有効」
 - [ ] 再起動後も `--status` の「サービス」が「動作中」になる
-- [ ] `python3 campus_chime.py --schedule` に翌営業日の予定が並ぶ（休館日を設定したなら、その日が「休館 …」の行で出る）
+- [ ] `python3 campus_chime.py --schedule` に翌営業日の予定が並ぶ
+- [ ] 休館日を設定したなら、`python3 campus_chime.py --schedule 100` にその日が「休館 …」の行で出る（100 件より先の日は、件数を増やす）
 - [ ] `python3 campus_chime.py --status` の「放送の休止」が「止めていません」（試しに止めたなら、`--pause-off` で戻してある）
 - [ ] スピーカーの音量が実際の運用位置で適切
 - [ ] 実際の正時（例: 14:00）に立ち会って放送を確認した

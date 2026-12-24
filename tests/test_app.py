@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 from tests.support import (SHIPPED_QUOTES, RecordingPlayer, block_network,
                            logs_enabled, make_event, make_wav)
 
-from chime import buildinfo, phrases
+from chime import buildinfo, phrases, status
 from chime.app import (INTERRUPTED_TEXT, NO_EVENTS_RECHECK_SECONDS, RETRY_SECONDS, ChimeApp,
                        PlayOutcome, describe_exception, exception_text, pause_reason)
 from chime.audio import Player, PlaybackError, PlaybackInterrupted
@@ -2973,6 +2973,269 @@ class StateFileTest(unittest.TestCase):
             app, state_file = self.make_app(tmp, dry_run=False)
             app.state.mark_fired("hourly:10", "2026-08-26")
             self.assertTrue(os.path.exists(state_file))
+
+
+# ---------------------------------------------------------------------------
+# 時計が飛んだとき（手で直した、NTP の大きな補正など）
+# ---------------------------------------------------------------------------
+class MovingBuilder(StubBuilder):
+    """組み立てのあいだに ``on_build(何回目か)`` を呼ぶ（時計を動かすのに使う）。"""
+
+    def __init__(self, segments, on_build):
+        super().__init__(segments)
+        self.on_build = on_build
+
+    def build(self, event):
+        self.on_build(len(self.built) + 1)
+        return super().build(event)
+
+
+class ClockJumpTestCase(PauseTestCase):
+    """水曜の時計（``self.moment``）を動かして、本物の ``Scheduler`` の上で確かめる。"""
+
+    def at(self, hour, minute, second=0):
+        return datetime(2026, 10, 14, hour, minute, second, tzinfo=TOKYO)
+
+    def build_moves_the_clock_to(self, moment):
+        """1 回目の組み立てのあいだに、時計が ``moment`` になる。"""
+        def on_build(number):
+            if number == 1:
+                self.moment = moment
+
+        self.app.builder = MovingBuilder([Segment(self.wav, label="テスト音")], on_build)
+
+
+class LatePlaybackTest(ClockJumpTestCase):
+    """再生の直前に、予定の時刻を大きく過ぎていたら鳴らさない（FR-07）。"""
+
+    def test_a_clock_jumping_forward_during_the_build_does_not_play_at_the_wrong_time(self):
+        self.moment = self.at(9, 59, 12)
+        event = self.scheduled()
+        self.build_moves_the_clock_to(self.at(14, 30))
+        with logs_enabled(), self.assertLogs("chime.app", level="WARNING") as captured:
+            self.app.run_event(event)
+        self.assertEqual(self.player.played, [])
+        self.assertFalse(self.app.state.is_fired(event.key, event.day))
+        entry = self.skipped_entry()
+        self.assertEqual(entry["late_seconds"], 16203)   # 9:59:57 の予定を 14:30 に鳴らしかけた
+        self.assertEqual(entry["reason"], "予定の時刻を約 270 分過ぎたため")
+        self.assertEqual((entry["played"], entry["total"]), (0, 0))
+        [message] = [record.getMessage() for record in captured.records]
+        self.assertIn("予定の再生時刻を 16203 秒過ぎているため鳴らしません", message)
+
+    def test_the_closing_broadcast_is_not_played_on_sunday_night(self):
+        self.moment = datetime(2026, 10, 16, 16, 56, 15, tzinfo=TOKYO)   # 金曜
+        event = self.scheduled("closing", date(2026, 10, 16))
+
+        def jump_to_sunday_night(target, interrupt):
+            self.moment = datetime(2026, 10, 18, 23, 10, tzinfo=TOKYO)
+            return True
+
+        self.install_sleeper(jump_to_sunday_night)
+        self.app.run_event(event)
+        self.assertEqual(self.player.played, [])
+        self.assertEqual((self.skipped_entry()["kind"], self.skipped_entry()["day"]),
+                         ("closing", "2026-10-16"))
+
+    def test_a_catch_up_chosen_within_the_grace_still_plays_after_a_slow_build(self):
+        self.moment = self.at(10, 1, 56)                  # 再生開始の 119 秒後に選ぶ
+        event = self.app._next_pending_event()
+        self.assertEqual(event.key, "hourly:10")
+        self.build_moves_the_clock_to(self.at(10, 2, 56))  # 天気の取得などで 60 秒かかった
+        self.app.run_event(event)
+        self.assertEqual(self.player.played, [self.wav])
+        self.assertEqual(self.only_entry()["result"], "ok")
+
+    def test_a_slow_build_alone_is_not_blamed_on_the_clock_alone(self):
+        self.moment = self.at(10, 1, 56)                  # 再生開始の 119 秒後に選ぶ
+        event = self.app._next_pending_event()
+        self.build_moves_the_clock_to(self.at(10, 3, 36))  # 時計は正しいまま、組み立てに 100 秒
+        with logs_enabled(), self.assertLogs("chime.app", level="WARNING") as captured:
+            self.app.run_event(event)
+        self.assertEqual(self.player.played, [])
+        [message] = [record.getMessage() for record in captured.records]
+        self.assertIn("予定の再生時刻を 219 秒過ぎているため鳴らしません"
+                      "（時計がずれたか、準備に時間がかかりすぎたと思われます）", message)
+
+    def test_the_limit_is_the_grace_plus_90_seconds(self):
+        for grace, late, plays in ((120, 210, True), (120, 211, False), (600, 690, True), (600, 691, False)):
+            with self.subTest(grace=grace, late=late):
+                self.app.scheduler.grace = float(grace)
+                self.player.played.clear()
+                event = self.scheduled()
+                self.moment = event.play_at + timedelta(seconds=late)
+                self.app.run_event(event)
+                self.assertEqual(bool(self.player.played), plays)
+
+    def test_it_plays_at_the_right_time_once_the_clock_is_corrected(self):
+        self.moment = self.at(9, 59, 12)
+        event = self.scheduled()
+        self.build_moves_the_clock_to(self.at(14, 30))
+        self.app.run_event(event)
+        self.moment = self.at(9, 59, 20)                   # 時計が直った
+        self.assertEqual(self.app._next_pending_event(), event)
+        self.install_sleeper()
+        self.app.run_event(event)
+        self.assertEqual(self.player.played, [self.wav])
+        self.assertEqual([entry["result"] for entry in self.entries()], ["ok", "skipped"])
+
+    def test_a_pause_wins_over_the_lateness(self):
+        self.moment = self.at(9, 59, 12)
+        event = self.scheduled()
+
+        def pause_and_jump(target, interrupt):
+            self.set_pause(reason="点検")
+            self.moment = self.at(14, 30)
+            return True
+
+        self.install_sleeper(pause_and_jump)
+        self.app.run_event(event)
+        entry = self.skipped_entry()
+        self.assertEqual(entry["reason"], "休止: 点検")
+        self.assertNotIn("late_seconds", entry)
+
+
+class ClockSetBackTest(ClockJumpTestCase):
+    """待っているあいだに時計が戻ったら、予定を選び直す（本物の ``sleep_until`` の上で）。"""
+
+    def ticking_wait(self, jumps=None):
+        """``stop_event.wait`` の代わり: 待った秒数だけ時計を進め、``jumps`` の回には時刻を置き換える。
+
+        1 回でも放送の記録ができたら、その次の待ちで停止を求める。
+        """
+        jumps = jumps or {}
+        waits = []
+
+        def wait(timeout=None):
+            self.guard.tick("stop_event.wait")
+            waits.append(timeout)
+            self.moment = jumps.get(len(waits), self.moment + timedelta(seconds=timeout))
+            if self.entries():
+                self.app.stop_event.set()
+            return self.app.stop_event.is_set()
+
+        self.app.stop_event.wait = wait
+        return waits
+
+    def spy_targets(self):
+        targets = []
+        real = self.app.scheduler.sleep_until
+
+        def spying(target, stop=None, precise=False, interrupt=None):
+            targets.append(target)
+            return real(target, stop, precise, interrupt)
+
+        self.app.scheduler.sleep_until = spying
+        return targets
+
+    def run_loop(self):
+        with logs_enabled(), self.assertLogs("chime", level="INFO") as captured:
+            self.assertEqual(self.app.run_forever(), 0)
+        return [record.getMessage() for record in captured.records]
+
+    def test_a_clock_set_back_during_the_prepare_wait_does_not_skip_the_chimes_in_between(self):
+        self.moment = self.at(12, 30)                      # 3 時間進んでいて、13 時を待っている
+        self.ticking_wait({1: self.at(9, 59)})
+        messages = self.run_loop()
+        self.assertEqual(self.player.played, [self.wav])
+        entry = self.only_entry()
+        self.assertEqual((entry["key"], entry["result"]), ("hourly:10", "ok"))
+        self.assertTrue([message for message in messages if message.startswith("時計が")], messages)
+        self.assertNotIn("休止の記録が変わりました。予定を選び直します。", messages)
+
+    def test_a_clock_set_back_during_the_build_is_noticed_by_the_precise_wait(self):
+        self.moment = self.at(12, 59, 20)                  # 13 時の準備に入っている
+        self.build_moves_the_clock_to(self.at(9, 59))
+        self.ticking_wait()
+        thirteen = self.scheduled("hourly:13")
+        self.run_loop()
+        self.assertEqual(self.player.played, [self.wav])
+        self.assertEqual(self.only_entry()["key"], "hourly:10")
+        self.assertFalse(self.app.state.is_fired(thirteen.key, thirteen.day))
+
+    def test_a_clock_set_back_during_the_precise_wait_abandons_that_playback(self):
+        # 2 回目の待ち（再生の時刻を待つ最初の 30 秒）のあいだに、時計が 9:59 に戻る。
+        self.moment = self.at(12, 59)
+        self.ticking_wait({2: self.at(9, 59)})
+        targets = self.spy_targets()
+        self.run_loop()
+        ten, thirteen = self.scheduled(), self.scheduled("hourly:13")
+        self.assertEqual(targets[:4], [thirteen.prepare_at, thirteen.play_at, ten.prepare_at, ten.play_at])
+        self.assertEqual(self.player.played, [self.wav])
+        self.assertEqual(self.only_entry()["key"], "hourly:10")
+        self.assertFalse(self.app.state.is_fired(thirteen.key, thirteen.day))
+
+    def test_a_fired_event_is_not_played_again_after_the_clock_is_set_back(self):
+        self.moment = self.at(10, 30)
+        self.app.state.mark_fired("hourly:10", "2026-10-14")
+        waits = []
+
+        def wait(timeout=None):
+            self.guard.tick("stop_event.wait")
+            waits.append(timeout)
+            if len(waits) == 1:
+                self.moment = self.at(9, 59)
+            else:
+                self.app.stop_event.set()
+            return self.app.stop_event.is_set()
+
+        self.app.stop_event.wait = wait
+        targets = self.spy_targets()
+        self.run_loop()
+        eleven = self.scheduled("hourly:11")
+        self.assertEqual(targets, [eleven.prepare_at, eleven.prepare_at])
+        self.assertEqual(self.player.played, [])
+        self.assertEqual(self.entries(), [])
+
+    def test_a_small_correction_neither_reselects_nor_loses_the_chime(self):
+        self.moment = self.at(9, 59)
+        self.ticking_wait({2: self.at(9, 59, 40)})         # 9:59:42 になるはずが、2 秒戻った
+        targets = self.spy_targets()
+        messages = self.run_loop()
+        ten, eleven = self.scheduled(), self.scheduled("hourly:11")
+        self.assertEqual(targets, [ten.prepare_at, ten.play_at, eleven.prepare_at])
+        self.assertEqual(self.player.played, [self.wav])
+        self.assertFalse([message for message in messages if message.startswith("時計が")], messages)
+
+
+# ---------------------------------------------------------------------------
+# 再生できない音源を飛ばした放送
+# ---------------------------------------------------------------------------
+class SkippedSegmentRecordTest(HistoryTestCase):
+    """1 つの音源が壊れていて飛ばした放送（残りは鳴る）の記録。"""
+
+    def setUp(self):
+        super().setUp()
+        broken = make_wav(os.path.join(self.root, "assets", "broken.wav"), seconds=0.01)
+
+        class FailingPlayer(RecordingPlayer):
+            def play_one(inner, segment):
+                if segment.path == broken:
+                    raise PlaybackError("壊れた音源")
+                super().play_one(segment)
+
+        self.player = FailingPlayer()
+        self.app._player = self.player
+        self.app.builder = StubBuilder(
+            [Segment(self.wav, label="テスト音"), Segment(broken, label="ひとこと", optional=True)],
+            quote="壊れたひとこと")
+
+    def test_it_needs_attention_in_status(self):
+        def no_commands(command, **kwargs):
+            raise OSError("テストでは外のコマンドを呼ばない")
+
+        self.app.run_event(self.past_event())
+        entry = self.only_entry()
+        self.assertEqual((entry["result"], entry["played"], entry["total"]), ("partial", 1, 2))
+        found = status.collect_status(self.app, run=no_commands, production=False, version="v")
+        reasons = status.attention(found)
+        self.assertTrue([reason for reason in reasons if "再生できずに飛ばした音源があります" in reason],
+                        reasons)
+
+    def test_the_quote_is_remembered_so_that_a_broken_one_is_not_picked_again_at_once(self):
+        self.app.run_event(self.past_event())
+        self.assertEqual(self.player.played, [self.wav])
+        self.assertEqual(self.app.state.recent_quotes(), ["壊れたひとこと"])
 
 
 if __name__ == "__main__":

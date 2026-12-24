@@ -125,6 +125,14 @@ class BuildHourlyTest(BuilderTestCase):
         self.make_builder().build_hourly(10)
         self.assertTrue(os.path.exists(self.time_signal))
 
+    def test_a_broken_time_signal_file_is_regenerated(self):
+        os.makedirs(os.path.dirname(self.time_signal), exist_ok=True)
+        open(self.time_signal, "wb").close()
+        plan = self.make_builder().build_hourly(10)
+        self.assertGreater(os.path.getsize(self.time_signal), 44)
+        self.assertEqual(plan.segments[0].path, self.time_signal)
+        self.assertEqual(plan.warnings, [])
+
     def test_pips_come_first(self):
         plan = self.make_builder().build_hourly(11)
         self.assertIn("時報音", self.labels(plan)[0])
